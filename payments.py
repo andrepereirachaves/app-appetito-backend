@@ -61,6 +61,9 @@ async def create_stripe_checkout_session(
             ],
             mode="payment",
             metadata={"order_id": order_id},
+            # Propagate the order binding to the PaymentIntent so the
+            # payment_intent.succeeded webhook can verify amount/order.
+            payment_intent_data={"metadata": {"order_id": order_id}},
             customer_email=customer_email,
             success_url=f"{APP_DOMAIN}/tracking/{order_id}?payment=success",
             cancel_url=f"{APP_DOMAIN}/{order_id.split('-')[0] if '-' in order_id else order_id}/checkout?payment=cancelled",

@@ -46,12 +46,20 @@ class AbandonedCartRequest(BaseModel):
 
 
 class PaymentRequest(BaseModel):
-    provider: str = Field(..., description="stripe or mercadopago")
-    order_id: str
-    amount_cents: int
-    description: str = "Pedido Appetito"
-    customer_email: str | None = None
-    customer_name: str | None = None
+    provider: Literal["stripe", "mercadopago"]
+    order_id: str = Field(
+        ..., min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$"
+    )
+    # Accepted only for backwards compatibility. The amount charged always
+    # comes from the stored order total; see create_payment().
+    amount_cents: int | None = Field(default=None, ge=0)
+    description: str = Field(default="Pedido Appetito", max_length=200)
+    customer_email: str | None = Field(
+        default=None,
+        max_length=254,
+        pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$",
+    )
+    customer_name: str | None = Field(default=None, max_length=200)
 
 
 class WebhookPayload(BaseModel):
@@ -1480,35 +1488,141 @@ async def get_public_catalog(slug: str):
 
 
 # ==========================================
+# PAYMENT HELPERS (server-side amount)
+# ==========================================
+
+# Order states that may still receive an online payment. Orders are created
+# with status="new" and no payment_status; "pending"/"unpaid" are accepted
+# for older rows. Paid, cancelled and completed orders are never payable
+# again through this endpoint.
+_PAYABLE_PAYMENT_STATUSES = {None, "", "pending", "unpaid", "awaiting_payment"}
+_NON_PAYABLE_ORDER_STATUSES = {"cancelled", "canceled", "completed", "delivered"}
+
+
+def _order_total_cents(order: dict) -> int | None:
+    total = _decimal_money(order.get("total"))
+    if total is None or total <= 0:
+        return None
+    return int((total * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _fetch_order(db, order_id: str) -> dict | None:
+    if not order_id or len(str(order_id)) > 100:
+        return None
+    resp = (
+        db.from_("orders")
+        .select("id, restaurant_id, total, payment_status, status, deleted_at")
+        .eq("id", order_id)
+        .is_("deleted_at", "null")
+        .limit(1)
+        .execute()
+    )
+    return resp.data[0] if resp.data else None
+
+
+def _is_payable_order(order: dict) -> bool:
+    if _order_total_cents(order) is None:
+        return False
+    if order.get("payment_status") not in _PAYABLE_PAYMENT_STATUSES:
+        return False
+    if str(order.get("status") or "").lower() in _NON_PAYABLE_ORDER_STATUSES:
+        return False
+    return True
+
+
+def _mark_order_paid_if_matches(
+    db, order_id: str, amount_cents, currency: str | None
+) -> str:
+    """Mark an order paid only when amount and currency match the stored total.
+
+    Returns one of: paid, already_paid, mismatch, not_payable, not_found.
+    Signed webhook events that do not match are acknowledged by the caller
+    with HTTP 200 so the provider does not retry a valid event forever;
+    they never change the order.
+    """
+    order = _fetch_order(db, order_id)
+    if not order:
+        return "not_found"
+    if order.get("payment_status") == "paid":
+        return "already_paid"
+    if not _is_payable_order(order):
+        return "not_payable"
+    try:
+        received_cents = int(amount_cents)
+    except (TypeError, ValueError):
+        return "mismatch"
+    if str(currency or "").lower() != "brl":
+        return "mismatch"
+    if received_cents != _order_total_cents(order):
+        return "mismatch"
+
+    query = (
+        db.from_("orders")
+        .update({"payment_status": "paid", "status": "preparing"})
+        .eq("id", order_id)
+    )
+    # Scope the transition to the status we just read, so a concurrent
+    # cancellation/completion is not overwritten blindly.
+    if order.get("status") is not None:
+        query = query.eq("status", order["status"])
+    query.execute()
+    return "paid"
+
+
+# ==========================================
 # PAYMENT ENDPOINTS
 # ==========================================
 
 
 @router.post("/payments/create")
 async def create_payment(payload: PaymentRequest):
-    """Create a payment (Stripe PaymentIntent or Mercado Pago preference)."""
+    """Create a payment for a stored order, priced by the server.
+
+    The client only chooses the provider and identifies the order. The
+    amount is always the stored order total in BRL; a divergent
+    amount_cents from the client is ignored. There is no confirmed
+    payments-table schema to record the attempt safely, so the attempt is
+    bound to the order through provider metadata/external_reference.
+    """
+    db = get_admin_db()
+    order = _fetch_order(db, payload.order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if not _is_payable_order(order):
+        raise HTTPException(status_code=409, detail="Order is not payable")
+
+    amount_cents = _order_total_cents(order)
+    if payload.amount_cents is not None and payload.amount_cents != amount_cents:
+        logger.warning(
+            "Ignoring divergent client payment amount for order %s", payload.order_id
+        )
+
     if payload.provider == "stripe":
         result = await create_stripe_checkout_session(
-            amount_cents=payload.amount_cents,
+            amount_cents=amount_cents,
             order_id=payload.order_id,
             description=payload.description,
             customer_email=payload.customer_email,
         )
-    elif payload.provider == "mercadopago":
+    else:  # mercadopago, enforced by the schema enum
         result = await create_mercadopago_payment(
-            amount_cents=payload.amount_cents,
+            amount_cents=amount_cents,
             order_id=payload.order_id,
             description=payload.description,
             customer_email=payload.customer_email,
             customer_name=payload.customer_name,
         )
-    else:
-        raise HTTPException(status_code=400, detail="Invalid provider. Use 'stripe' or 'mercadopago'.")
 
     if "error" in result:
-        raise HTTPException(status_code=502, detail=result["error"])
+        logger.warning("Payment provider failed for order %s", payload.order_id)
+        raise HTTPException(status_code=502, detail="Payment provider unavailable")
 
-    return result
+    return {
+        **result,
+        "order_id": payload.order_id,
+        "amount_cents": amount_cents,
+        "currency": "BRL",
+    }
 
 
 # ==========================================
@@ -1534,14 +1648,29 @@ async def stripe_webhook(request: Request):
         return {"status": "duplicate"}
 
     event_type = event.get("type", "")
-    if event_type == "payment_intent.succeeded":
-        intent = event["data"]["object"]
-        order_id = intent.get("metadata", {}).get("order_id")
+    if event_type in ("payment_intent.succeeded", "checkout.session.completed"):
+        obj = (event.get("data") or {}).get("object") or {}
+        metadata = obj.get("metadata") or {}
+        order_id = metadata.get("order_id")
+        if event_type == "checkout.session.completed":
+            # Only a session Stripe itself reports as paid can settle.
+            if obj.get("payment_status") != "paid":
+                return {"status": "ok"}
+            amount_cents = obj.get("amount_total")
+        else:
+            amount_cents = obj.get("amount_received", obj.get("amount"))
         if order_id:
-            db.from_("orders").update({"payment_status": "paid", "status": "preparing"}).eq(
-                "id", order_id
-            ).execute()
-            logger.info("Payment succeeded for order %s", order_id)
+            outcome = _mark_order_paid_if_matches(
+                db, order_id, amount_cents, obj.get("currency")
+            )
+            if outcome == "paid":
+                logger.info("Payment succeeded for order %s", order_id)
+            elif outcome != "already_paid":
+                # Valid signed event, wrong amount/currency/order: ack it
+                # so Stripe does not retry forever, but never mark paid.
+                logger.warning(
+                    "Stripe payment not applied for order %s: %s", order_id, outcome
+                )
 
     return {"status": "ok"}
 
@@ -1571,7 +1700,7 @@ async def mercadopago_webhook(request: Request):
     # Mercado Pago sends topic=payment with resource=payment_id
     topic = body.get("topic") or body.get("type", "")
     if topic in ("payment", "merchant_order"):
-        resource_id = body.get("resource") or body.get("data", {}).get("id", "")
+        resource_id = body.get("resource") or (body.get("data") or {}).get("id", "")
         if resource_id:
             headers = {
                 "Authorization": f"Bearer {os.environ.get('MERCADO_PAGO_ACCESS_TOKEN', '')}",
@@ -1584,10 +1713,33 @@ async def mercadopago_webhook(request: Request):
                     payment = resp.json()
                     if payment.get("status") == "approved":
                         order_id = payment.get("external_reference", "")
+                        amount = _decimal_money(payment.get("transaction_amount"))
+                        amount_cents = (
+                            int(
+                                (amount * Decimal("100")).quantize(
+                                    Decimal("1"), rounding=ROUND_HALF_UP
+                                )
+                            )
+                            if amount is not None
+                            else None
+                        )
                         if order_id:
-                            db.from_("orders").update(
-                                {"payment_status": "paid", "status": "preparing"}
-                            ).eq("id", order_id).execute()
-                            logger.info("Mercado Pago payment approved for order %s", order_id)
+                            outcome = _mark_order_paid_if_matches(
+                                db,
+                                order_id,
+                                amount_cents,
+                                payment.get("currency_id"),
+                            )
+                            if outcome == "paid":
+                                logger.info(
+                                    "Mercado Pago payment approved for order %s",
+                                    order_id,
+                                )
+                            elif outcome != "already_paid":
+                                logger.warning(
+                                    "Mercado Pago payment not applied for order %s: %s",
+                                    order_id,
+                                    outcome,
+                                )
 
     return {"status": "ok"}
