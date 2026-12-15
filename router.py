@@ -1,13 +1,18 @@
+import hmac
 import json
 import logging
 import os
+import re
+import time
+from collections import defaultdict, deque
+from threading import Lock
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Literal
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from database import get_admin_db
 from meta import send_facebook_menu_link, send_instagram_menu_link
@@ -29,6 +34,61 @@ router = APIRouter()
 
 APP_DOMAIN = os.environ.get("APP_DOMAIN", "http://localhost:3000")
 
+# Abandoned-cart reminders send WhatsApp from the restaurant instance, so
+# they get their own conservative in-memory limits in addition to the
+# internal API key. NOTE: in a multi-process production deployment these
+# counters must move to shared storage (item 10); per-process memory only
+# bounds abuse within one worker.
+_abandoned_cart_attempts: dict[str, deque[float]] = defaultdict(deque)
+_abandoned_cart_lock = Lock()
+
+
+def _positive_env_int(name: str, default: int) -> int:
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _require_abandoned_cart_api_key(request: Request) -> None:
+    """Fail closed unless the caller proves it is an internal service."""
+    configured = os.environ.get("ABANDONED_CART_API_KEY", "").strip()
+    if not configured:
+        raise HTTPException(status_code=503, detail="Service unavailable")
+    provided = request.headers.get("x-internal-api-key", "")
+    if not provided or not hmac.compare_digest(provided, configured):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def _check_abandoned_cart_rate_limit(restaurant_id: str, phone: str) -> None:
+    window = _positive_env_int("ABANDONED_CART_RATE_LIMIT_WINDOW_SECONDS", 3600)
+    per_phone = _positive_env_int("ABANDONED_CART_RATE_LIMIT_PER_PHONE", 1)
+    per_restaurant = _positive_env_int(
+        "ABANDONED_CART_RATE_LIMIT_PER_RESTAURANT", 20
+    )
+    now = time.monotonic()
+    checks = [
+        (f"phone:{restaurant_id}:{phone}", per_phone),
+        (f"restaurant:{restaurant_id}", per_restaurant),
+    ]
+    with _abandoned_cart_lock:
+        for key, limit in checks:
+            attempts = _abandoned_cart_attempts[key]
+            while attempts and attempts[0] <= now - window:
+                attempts.popleft()
+            if len(attempts) >= limit:
+                raise HTTPException(status_code=429, detail="Too many requests")
+        for key, _limit in checks:
+            _abandoned_cart_attempts[key].append(now)
+
+
+def _sanitize_whatsapp_name(name: str) -> str:
+    # WhatsApp formatting markers in a customer-controlled name must not
+    # turn the greeting into bold/italic/strikethrough or a fake quote.
+    cleaned = re.sub(r"[*_~`<>]", "", name)
+    return " ".join(cleaned.split()) or "cliente"
+
 
 # ==========================================
 # SCHEMAS
@@ -36,13 +96,58 @@ APP_DOMAIN = os.environ.get("APP_DOMAIN", "http://localhost:3000")
 
 
 class AbandonedCartRequest(BaseModel):
-    restaurant_id: str
-    customer_phone: str
-    customer_name: str
-    slug: str
-    item_count: int
-    cart_total_cents: int
-    items_summary: str | None = None
+    """Internal abandoned-cart reminder request.
+
+    This is not a public checkout payload: the endpoint also requires the
+    X-Internal-Api-Key header. Fields are deliberately narrow because the
+    values end up in a WhatsApp message sent from the restaurant instance.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    restaurant_id: str = Field(
+        ..., min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$"
+    )
+    customer_phone: str = Field(..., min_length=10, max_length=20)
+    customer_name: str = Field(..., min_length=1, max_length=80)
+    slug: str = Field(
+        ..., min_length=1, max_length=100, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
+    )
+    item_count: int = Field(..., ge=1, le=100)
+    cart_total_cents: int = Field(..., ge=0, le=10_000_000)
+    items_summary: str | None = Field(default=None, max_length=500)
+
+    @field_validator("customer_phone")
+    @classmethod
+    def _normalize_phone(cls, value: str) -> str:
+        normalized = re.sub(r"[\s\-()]", "", value.strip())
+        if normalized.startswith("+"):
+            normalized = normalized[1:]
+        if not normalized.isdigit() or not 10 <= len(normalized) <= 15:
+            raise ValueError("invalid phone")
+        return normalized
+
+    @field_validator("customer_name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("invalid name")
+        cleaned = " ".join(value.split())
+        if not cleaned:
+            raise ValueError("invalid name")
+        return cleaned
+
+    @field_validator("items_summary")
+    @classmethod
+    def _validate_items_summary(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("invalid items summary")
+        cleaned = " ".join(value.split())
+        if re.search(r"https?://|www\.", cleaned, flags=re.IGNORECASE):
+            raise ValueError("links are not allowed in items summary")
+        return cleaned or None
 
 
 class PaymentRequest(BaseModel):
@@ -870,15 +975,55 @@ async def ubereats_webhook(request: Request):
 
 
 @router.post("/abandoned-cart/remind")
-async def abandoned_cart_remind(payload: AbandonedCartRequest):
-    """Save abandoned cart record and send WhatsApp recovery message."""
+async def abandoned_cart_remind(payload: AbandonedCartRequest, request: Request):
+    """Send an abandoned-cart WhatsApp reminder (internal callers only).
+
+    Security (item 4): this endpoint used to be public, so anyone could
+    make the restaurant instance message any phone with a link built from
+    caller-supplied slug/phone. It now fails closed without
+    ABANDONED_CART_API_KEY, requires X-Internal-Api-Key, resolves the
+    restaurant in the database and checks the slug against it, applies a
+    specific rate limit, and builds the link only from APP_DOMAIN plus the
+    slug stored for that restaurant (never the phone in the URL).
+
+    Persistence is part of the safety contract: the attempt must be
+    recorded in carts_abandoned before sending. That table was not found
+    in the live Supabase schema on 15/12/2026, so until its migration is
+    approved and applied this endpoint returns 503 and sends nothing,
+    instead of sending unaudited messages.
+    """
+    _require_abandoned_cart_api_key(request)
     db = get_admin_db()
 
-    # Store in Supabase for analytics
+    try:
+        rest_resp = (
+            db.from_("restaurants")
+            .select("id, slug, active")
+            .eq("id", payload.restaurant_id)
+            .eq("active", True)
+            .is_("deleted_at", "null")
+            .limit(1)
+            .execute()
+        )
+    except Exception as e:
+        logger.error(
+            "Abandoned cart restaurant lookup failed: %s", type(e).__name__
+        )
+        raise HTTPException(status_code=503, detail="Service unavailable") from None
+
+    if not rest_resp.data or rest_resp.data[0].get("slug") != payload.slug:
+        raise HTTPException(status_code=404, detail="Restaurant not found")
+
+    restaurant = rest_resp.data[0]
+    restaurant_id = restaurant["id"]
+    restaurant_slug = restaurant["slug"]
+
+    _check_abandoned_cart_rate_limit(restaurant_id, payload.customer_phone)
+
     try:
         db.from_("carts_abandoned").insert(
             {
-                "restaurant_id": payload.restaurant_id,
+                "restaurant_id": restaurant_id,
                 "customer_phone": payload.customer_phone,
                 "customer_name": payload.customer_name,
                 "item_count": payload.item_count,
@@ -888,13 +1033,18 @@ async def abandoned_cart_remind(payload: AbandonedCartRequest):
             }
         ).execute()
     except Exception as e:
-        logger.warning("Failed to store abandoned cart: %s", e)
+        logger.error(
+            "Abandoned cart record failed for restaurant %s: %s",
+            restaurant_id,
+            type(e).__name__,
+        )
+        raise HTTPException(status_code=503, detail="Service unavailable") from None
 
-    # Send WhatsApp recovery message
-    cart_url = f"{APP_DOMAIN}/{payload.slug}?cart_recovery=true&phone={payload.customer_phone}"
+    cart_url = f"{APP_DOMAIN.rstrip('/')}/{restaurant_slug}?cart_recovery=true"
+    item_label = "item" if payload.item_count == 1 else "itens"
     message = (
-        f"Oi {payload.customer_name}! 🛒\n\n"
-        f"Você deixou {payload.item_count} itens no carrinho.\n"
+        f"Oi {_sanitize_whatsapp_name(payload.customer_name)}! 🛒\n\n"
+        f"Você deixou {payload.item_count} {item_label} no carrinho.\n"
         f"Que tal finalizar seu pedido agora?\n\n"
         f"{cart_url}\n\n"
         f"Seu carrinho está guardado! 💛"
@@ -902,10 +1052,17 @@ async def abandoned_cart_remind(payload: AbandonedCartRequest):
 
     try:
         await send_text(phone=payload.customer_phone, message=message)
-        return {"status": "sent", "phone": payload.customer_phone}
     except Exception as e:
-        logger.error("Failed to send abandoned cart WA: %s", e)
-        return {"status": "error", "detail": str(e)}
+        logger.error(
+            "Abandoned cart WhatsApp failed for restaurant %s: %s",
+            restaurant_id,
+            type(e).__name__,
+        )
+        raise HTTPException(
+            status_code=502, detail="Failed to send message"
+        ) from None
+
+    return {"status": "sent"}
 
 
 # ==========================================
