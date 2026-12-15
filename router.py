@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import hmac
 import json
 import logging
@@ -89,6 +91,89 @@ def _sanitize_whatsapp_name(name: str) -> str:
     cleaned = re.sub(r"[*_~`<>]", "", name)
     return " ".join(cleaned.split()) or "cliente"
 
+
+# ==========================================
+# ORDER TRACKING TOKEN (security item 5)
+# ==========================================
+# A tracking token is an opaque, expiring proof that the caller created
+# the order. It is HMAC-SHA256 over the order id and expiry, keyed by
+# ORDER_TRACKING_SECRET (a dedicated secret: never reuse the Supabase
+# service_role key, Stripe keys, webhook secrets or the abandoned-cart
+# API key). Format: v1.<expiry-unix>.<base64url-signature>.
+
+_ORDER_TRACKING_DEFAULT_TTL_SECONDS = 7 * 24 * 3600
+_ORDER_TRACKING_MIN_TTL_SECONDS = 60
+_ORDER_TRACKING_MAX_TTL_SECONDS = 30 * 24 * 3600
+_ORDER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _order_tracking_secret() -> str:
+    return os.environ.get("ORDER_TRACKING_SECRET", "").strip()
+
+
+def _order_tracking_ttl_seconds() -> int:
+    try:
+        value = int(
+            os.environ.get(
+                "ORDER_TRACKING_TOKEN_TTL_SECONDS",
+                str(_ORDER_TRACKING_DEFAULT_TTL_SECONDS),
+            )
+        )
+    except ValueError:
+        return _ORDER_TRACKING_DEFAULT_TTL_SECONDS
+    return max(
+        _ORDER_TRACKING_MIN_TTL_SECONDS,
+        min(_ORDER_TRACKING_MAX_TTL_SECONDS, value),
+    )
+
+
+def _order_tracking_signature(secret: str, order_id: str, expires_at: int) -> str:
+    message = f"order-tracking:v1:{order_id}:{expires_at}".encode()
+    digest = hmac.new(secret.encode(), message, hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+
+
+def _issue_order_tracking_token(order_id: str) -> str | None:
+    """Return a signed tracking token, or None when no secret is set.
+
+    Order creation must not fail just because tracking is not configured
+    yet; in that case the token is null and order reads fail closed.
+    """
+    secret = _order_tracking_secret()
+    if not secret:
+        return None
+    expires_at = int(time.time()) + _order_tracking_ttl_seconds()
+    signature = _order_tracking_signature(secret, order_id, expires_at)
+    return f"v1.{expires_at}.{signature}"
+
+
+def _require_order_tracking_token(order_id: str, request: Request) -> None:
+    """Fail closed unless the header token is valid for this order.
+
+    The token is accepted only via the X-Order-Tracking-Token header,
+    never via the query string (URLs leak into logs and referrers).
+    Every failure is the same generic 401 so the response never reveals
+    whether the order exists.
+    """
+    secret = _order_tracking_secret()
+    if not secret:
+        raise HTTPException(status_code=503, detail="Service unavailable")
+    unauthorized = HTTPException(status_code=401, detail="Unauthorized")
+    if not _ORDER_ID_PATTERN.match(order_id or ""):
+        raise unauthorized
+    token = request.headers.get("x-order-tracking-token", "").strip()
+    parts = token.split(".")
+    if len(parts) != 3 or parts[0] != "v1":
+        raise unauthorized
+    try:
+        expires_at = int(parts[1])
+    except ValueError:
+        raise unauthorized from None
+    if expires_at <= int(time.time()):
+        raise unauthorized
+    expected = _order_tracking_signature(secret, order_id, expires_at)
+    if not hmac.compare_digest(parts[2], expected):
+        raise unauthorized
 
 # ==========================================
 # SCHEMAS
@@ -1410,7 +1495,14 @@ async def create_order(payload: CreateOrderRequest):
             except Exception:
                 pass
 
-        return {"message": "Order created successfully", "order": order}
+        return {
+            "message": "Order created successfully",
+            "order": order,
+            # Proof of ownership for GET /orders/{id}; the frontend
+            # stores it and sends it as X-Order-Tracking-Token.
+            # Null when ORDER_TRACKING_SECRET is not configured.
+            "tracking_token": _issue_order_tracking_token(order_id),
+        }
 
     except HTTPException:
         raise
@@ -1424,16 +1516,22 @@ async def create_order(payload: CreateOrderRequest):
 
 
 @router.get("/orders/{order_id}")
-async def get_order(order_id: str):
-    """Public order tracking — returns safe fields for the customer."""
+async def get_order(order_id: str, request: Request):
+    """Order tracking for the customer who created the order.
+
+    Requires the signed tracking token issued at creation, sent only in
+    the X-Order-Tracking-Token header. The response is minimized to what
+    tracking needs: no order notes (they can carry name/phone), no
+    delivery address, no CPF and no internal customer/restaurant ids.
+    """
+    _require_order_tracking_token(order_id, request)
     db = get_admin_db()
     try:
         resp = (
             db.from_("orders")
             .select(
-                "id, status, type, total, subtotal, delivery_fee, discount_amount, "
-                "payment_method, payment_status, notes, created_at, "
-                "delivery_address, delivery_neighborhood, delivery_city"
+                "id, status, type, total, subtotal, delivery_fee, "
+                "discount_amount, payment_method, payment_status, created_at"
             )
             .eq("id", order_id)
             .is_("deleted_at", "null")
@@ -1443,21 +1541,50 @@ async def get_order(order_id: str):
         if not resp.data:
             raise HTTPException(status_code=404, detail="Order not found")
 
-        order = resp.data[0]
+        row = resp.data[0]
+        # Whitelist again on the way out so a wider select or a future
+        # column can never leak customer data through this endpoint.
+        order = {
+            field: row.get(field)
+            for field in (
+                "id",
+                "status",
+                "type",
+                "total",
+                "subtotal",
+                "delivery_fee",
+                "discount_amount",
+                "payment_method",
+                "payment_status",
+                "created_at",
+            )
+        }
 
         items_resp = (
             db.from_("order_items")
-            .select("id, product_id, product_name, quantity, unit_price, total_price, notes, options")
+            .select("product_name, quantity, unit_price, total_price, notes")
             .eq("order_id", order_id)
             .execute()
         )
-        order["items"] = items_resp.data or []
+        order["items"] = [
+            {
+                field: item.get(field)
+                for field in (
+                    "product_name",
+                    "quantity",
+                    "unit_price",
+                    "total_price",
+                    "notes",
+                )
+            }
+            for item in (items_resp.data or [])
+        ]
         return order
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
+    except Exception as exc:
+        logger.error("Error reading order: %s", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="Failed to read order") from None
 
 # ==========================================
 # COUPONS — PUBLIC VALIDATION
