@@ -1,0 +1,2029 @@
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import time
+from collections import defaultdict, deque
+from threading import Lock
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from typing import Literal
+
+import httpx
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from database import get_admin_db
+from meta import send_facebook_menu_link, send_instagram_menu_link
+from payments import create_mercadopago_payment, create_stripe_checkout_session
+from telegram_bot import send_menu_link as send_tg_menu_link
+from webhooks import (
+    dedupe,
+    extract_event_id,
+    verify_meta_signature,
+    verify_telegram_signature,
+    verify_ubereats_signature,
+    verify_whatsapp_signature,
+)
+from whatsapp import send_menu_link as send_wa_menu_link
+from whatsapp import send_text
+
+logger = logging.getLogger(__name__)
+router = APIRouter()
+
+APP_DOMAIN = os.environ.get("APP_DOMAIN", "http://localhost:3000")
+
+# Abandoned-cart reminders send WhatsApp from the restaurant instance, so
+# they get their own conservative in-memory limits in addition to the
+# internal API key. NOTE: in a multi-process production deployment these
+# counters must move to shared storage (item 10); per-process memory only
+# bounds abuse within one worker.
+_abandoned_cart_attempts: dict[str, deque[float]] = defaultdict(deque)
+_abandoned_cart_lock = Lock()
+
+
+def _positive_env_int(name: str, default: int) -> int:
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def _require_abandoned_cart_api_key(request: Request) -> None:
+    """Fail closed unless the caller proves it is an internal service."""
+    configured = os.environ.get("ABANDONED_CART_API_KEY", "").strip()
+    if not configured:
+        raise HTTPException(status_code=503, detail="Service unavailable")
+    provided = request.headers.get("x-internal-api-key", "")
+    if not provided or not hmac.compare_digest(provided, configured):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def _check_abandoned_cart_rate_limit(restaurant_id: str, phone: str) -> None:
+    window = _positive_env_int("ABANDONED_CART_RATE_LIMIT_WINDOW_SECONDS", 3600)
+    per_phone = _positive_env_int("ABANDONED_CART_RATE_LIMIT_PER_PHONE", 1)
+    per_restaurant = _positive_env_int(
+        "ABANDONED_CART_RATE_LIMIT_PER_RESTAURANT", 20
+    )
+    now = time.monotonic()
+    checks = [
+        (f"phone:{restaurant_id}:{phone}", per_phone),
+        (f"restaurant:{restaurant_id}", per_restaurant),
+    ]
+    with _abandoned_cart_lock:
+        for key, limit in checks:
+            attempts = _abandoned_cart_attempts[key]
+            while attempts and attempts[0] <= now - window:
+                attempts.popleft()
+            if len(attempts) >= limit:
+                raise HTTPException(status_code=429, detail="Too many requests")
+        for key, _limit in checks:
+            _abandoned_cart_attempts[key].append(now)
+
+
+def _sanitize_whatsapp_name(name: str) -> str:
+    # WhatsApp formatting markers in a customer-controlled name must not
+    # turn the greeting into bold/italic/strikethrough or a fake quote.
+    cleaned = re.sub(r"[*_~`<>]", "", name)
+    return " ".join(cleaned.split()) or "cliente"
+
+
+# ==========================================
+# ORDER TRACKING TOKEN (security item 5)
+# ==========================================
+# A tracking token is an opaque, expiring proof that the caller created
+# the order. It is HMAC-SHA256 over the order id and expiry, keyed by
+# ORDER_TRACKING_SECRET (a dedicated secret: never reuse the Supabase
+# service_role key, Stripe keys, webhook secrets or the abandoned-cart
+# API key). Format: v1.<expiry-unix>.<base64url-signature>.
+
+_ORDER_TRACKING_DEFAULT_TTL_SECONDS = 7 * 24 * 3600
+_ORDER_TRACKING_MIN_TTL_SECONDS = 60
+_ORDER_TRACKING_MAX_TTL_SECONDS = 30 * 24 * 3600
+_ORDER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _order_tracking_secret() -> str:
+    return os.environ.get("ORDER_TRACKING_SECRET", "").strip()
+
+
+def _order_tracking_ttl_seconds() -> int:
+    try:
+        value = int(
+            os.environ.get(
+                "ORDER_TRACKING_TOKEN_TTL_SECONDS",
+                str(_ORDER_TRACKING_DEFAULT_TTL_SECONDS),
+            )
+        )
+    except ValueError:
+        return _ORDER_TRACKING_DEFAULT_TTL_SECONDS
+    return max(
+        _ORDER_TRACKING_MIN_TTL_SECONDS,
+        min(_ORDER_TRACKING_MAX_TTL_SECONDS, value),
+    )
+
+
+def _order_tracking_signature(secret: str, order_id: str, expires_at: int) -> str:
+    message = f"order-tracking:v1:{order_id}:{expires_at}".encode()
+    digest = hmac.new(secret.encode(), message, hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+
+
+def _issue_order_tracking_token(order_id: str) -> str | None:
+    """Return a signed tracking token, or None when no secret is set.
+
+    Order creation must not fail just because tracking is not configured
+    yet; in that case the token is null and order reads fail closed.
+    """
+    secret = _order_tracking_secret()
+    if not secret:
+        return None
+    expires_at = int(time.time()) + _order_tracking_ttl_seconds()
+    signature = _order_tracking_signature(secret, order_id, expires_at)
+    return f"v1.{expires_at}.{signature}"
+
+
+def _require_order_tracking_token(order_id: str, request: Request) -> None:
+    """Fail closed unless the header token is valid for this order.
+
+    The token is accepted only via the X-Order-Tracking-Token header,
+    never via the query string (URLs leak into logs and referrers).
+    Every failure is the same generic 401 so the response never reveals
+    whether the order exists.
+    """
+    secret = _order_tracking_secret()
+    if not secret:
+        raise HTTPException(status_code=503, detail="Service unavailable")
+    unauthorized = HTTPException(status_code=401, detail="Unauthorized")
+    if not _ORDER_ID_PATTERN.match(order_id or ""):
+        raise unauthorized
+    token = request.headers.get("x-order-tracking-token", "").strip()
+    parts = token.split(".")
+    if len(parts) != 3 or parts[0] != "v1":
+        raise unauthorized
+    try:
+        expires_at = int(parts[1])
+    except ValueError:
+        raise unauthorized from None
+    if expires_at <= int(time.time()):
+        raise unauthorized
+    expected = _order_tracking_signature(secret, order_id, expires_at)
+    if not hmac.compare_digest(parts[2], expected):
+        raise unauthorized
+
+# ==========================================
+# SCHEMAS
+# ==========================================
+
+
+class AbandonedCartRequest(BaseModel):
+    """Internal abandoned-cart reminder request.
+
+    This is not a public checkout payload: the endpoint also requires the
+    X-Internal-Api-Key header. Fields are deliberately narrow because the
+    values end up in a WhatsApp message sent from the restaurant instance.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    restaurant_id: str = Field(
+        ..., min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$"
+    )
+    customer_phone: str = Field(..., min_length=10, max_length=20)
+    customer_name: str = Field(..., min_length=1, max_length=80)
+    slug: str = Field(
+        ..., min_length=1, max_length=100, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
+    )
+    item_count: int = Field(..., ge=1, le=100)
+    cart_total_cents: int = Field(..., ge=0, le=10_000_000)
+    items_summary: str | None = Field(default=None, max_length=500)
+
+    @field_validator("customer_phone")
+    @classmethod
+    def _normalize_phone(cls, value: str) -> str:
+        normalized = re.sub(r"[\s\-()]", "", value.strip())
+        if normalized.startswith("+"):
+            normalized = normalized[1:]
+        if not normalized.isdigit() or not 10 <= len(normalized) <= 15:
+            raise ValueError("invalid phone")
+        return normalized
+
+    @field_validator("customer_name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("invalid name")
+        cleaned = " ".join(value.split())
+        if not cleaned:
+            raise ValueError("invalid name")
+        return cleaned
+
+    @field_validator("items_summary")
+    @classmethod
+    def _validate_items_summary(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("invalid items summary")
+        cleaned = " ".join(value.split())
+        if re.search(r"https?://|www\.", cleaned, flags=re.IGNORECASE):
+            raise ValueError("links are not allowed in items summary")
+        return cleaned or None
+
+
+class PaymentRequest(BaseModel):
+    provider: Literal["stripe", "mercadopago"]
+    order_id: str = Field(
+        ..., min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$"
+    )
+    # Accepted only for backwards compatibility. The amount charged always
+    # comes from the stored order total; see create_payment().
+    amount_cents: int | None = Field(default=None, ge=0)
+    description: str = Field(default="Pedido Appetito", max_length=200)
+    customer_email: str | None = Field(
+        default=None,
+        max_length=254,
+        pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$",
+    )
+    customer_name: str | None = Field(default=None, max_length=200)
+
+
+class WebhookPayload(BaseModel):
+    """Generic WhatsApp webhook payload (Z-API compatible)."""
+    phone: str | None = None
+    message: dict | None = None
+    text: str | None = None
+    sender: str | None = None
+
+
+class OrderItemSchema(BaseModel):
+    product_id: str = Field(..., min_length=1, max_length=100)
+    # Accepted only for backwards compatibility; the server always uses the
+    # product name and prices from the restaurant catalog.
+    product_name: str | None = Field(default=None, max_length=200)
+    quantity: int = Field(..., ge=1, le=99)
+    unit_price: float | None = None
+    total_price: float | None = None
+    notes: str | None = Field(default=None, max_length=500)
+    options: dict | None = None
+
+
+class CreateOrderRequest(BaseModel):
+    restaurant_slug: str = Field(..., min_length=1, max_length=100)
+    customer_name: str | None = Field(default=None, max_length=200)
+    customer_phone: str | None = Field(default=None, max_length=30)
+    customer_cpf: str | None = Field(default=None, max_length=20)
+    type: Literal["delivery", "pickup", "dine_in"]
+    table_id: str | None = Field(default=None, max_length=100)
+    payment_method: (
+        Literal[
+            "pix",
+            "credit",
+            "debit",
+            "cash",
+            "card",
+            "delivery_cash",
+            "delivery_card",
+            "stripe",
+            "mercadopago",
+            "online",
+        ]
+        | None
+    ) = None
+    notes: str | None = Field(default=None, max_length=1000)
+    order_source: Literal[
+        "website",
+        "whatsapp",
+        "telegram",
+        "facebook",
+        "instagram",
+        "uber_eats",
+        "app",
+        "phone",
+        "counter",
+    ] = "website"
+    items: list[OrderItemSchema] = Field(..., min_length=1, max_length=50)
+    # Monetary values sent by the client are accepted only so old clients do
+    # not break. They never determine the order total; see create_order().
+    subttotal: float | None = None
+    delivery_fee: float | None = None
+    discount_amount: float | None = None
+    coupon_code: str | None = Field(default=None, max_length=50)
+
+
+class CouponValidateRequest(BaseModel):
+    code: str
+    restaurant_id: str
+    order_value: float
+
+
+
+# ==========================================
+# ORDER PRICING HELPERS (server-side)
+# ==========================================
+
+_CENT = Decimal("0.01")
+
+
+def _decimal_money(value) -> Decimal | None:
+    """Parse a catalog/config money value as Decimal reais, or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    if not amount.is_finite():
+        return None
+    return amount.quantize(_CENT, rounding=ROUND_HALF_UP)
+
+
+def _money_float(value: Decimal) -> float:
+    return float(value.quantize(_CENT, rounding=ROUND_HALF_UP))
+
+
+def _restaurant_config(restaurant: dict) -> dict:
+    cfg = restaurant.get("config_json") or {}
+    if isinstance(cfg, str):
+        try:
+            cfg = json.loads(cfg)
+        except (TypeError, ValueError):
+            return {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def _extract_option_selection(options) -> tuple[dict[str, int], str | None]:
+    """Extract option IDs from the supported, documented option shapes.
+
+    Supported shapes:
+      {"option_ids": ["..."]}
+      {"selected_options": [{"id": "...", "quantity": 1}, "..."]}
+      {"options": [...same as selected_options...]}
+      {"groups": [{"option_ids": [...]}, {"options": [...]}]}
+      any of the above plus {"size_id": "..."}
+
+    Prices embedded in the payload are ignored. Any other non-empty shape is
+    rejected instead of guessing, so an unknown option is never charged at a
+    client-supplied price.
+    """
+    if options is None or options == {}:
+        return {}, None
+    if not isinstance(options, dict):
+        raise ValueError("invalid options")
+
+    allowed_keys = {
+        "option_ids",
+        "selected_option_ids",
+        "selected_options",
+        "options",
+        "selections",
+        "groups",
+        "size_id",
+        "menu_item_size_id",
+    }
+    if set(options) - allowed_keys:
+        raise ValueError("invalid options")
+
+    size_id = options.get("size_id") or options.get("menu_item_size_id")
+    if size_id is not None and (
+        not isinstance(size_id, str) or not size_id.strip() or len(size_id) > 100
+    ):
+        raise ValueError("invalid size")
+
+    quantities: dict[str, int] = {}
+
+    def add_option(option_id, quantity=1):
+        if (
+            not isinstance(option_id, str)
+            or not option_id.strip()
+            or len(option_id) > 100
+            or isinstance(quantity, bool)
+            or not isinstance(quantity, int)
+            or quantity < 1
+            or quantity > 99
+        ):
+            raise ValueError("invalid option")
+        quantities[option_id] = quantities.get(option_id, 0) + quantity
+        if quantities[option_id] > 99:
+            raise ValueError("invalid option quantity")
+
+    def walk(value):
+        if isinstance(value, str):
+            add_option(value)
+            return
+        if isinstance(value, list):
+            if len(value) > 100:
+                raise ValueError("too many options")
+            for entry in value:
+                walk(entry)
+            return
+        if isinstance(value, dict):
+            option_id = value.get("option_id") or value.get("id")
+            # A group object has its own id; only treat id as an option id
+            # when the object is not carrying nested selections.
+            nested_keys = {
+                "option_ids",
+                "selected_option_ids",
+                "selected_options",
+                "options",
+                "selections",
+            }
+            if option_id and not (set(value) & nested_keys):
+                add_option(option_id, value.get("quantity", 1))
+                return
+            for key in nested_keys:
+                if key in value:
+                    walk(value[key])
+            return
+        raise ValueError("invalid option")
+
+    for key in (
+        "option_ids",
+        "selected_option_ids",
+        "selected_options",
+        "options",
+        "selections",
+        "groups",
+    ):
+        if key in options:
+            walk(options[key])
+
+    return quantities, size_id
+
+
+# ==========================================
+# HEALTH
+# ==========================================
+
+
+@router.get("/health")
+async def health():
+    return {"status": "ok", "service": "cardapiodigital"}
+
+
+# ==========================================
+# WHATSAPP WEBHOOK
+# ==========================================
+
+
+@router.post("/webhook/whatsapp")
+async def whatsapp_webhook(request: Request):
+    """
+    Recebe webhooks do WhatsApp (Z-API / Evolution API).
+    Identifica o restaurante pelo número de telefone do destinatário
+    e envia o link do cardápio digital.
+    """
+    payload = await request.body()
+    if not payload:
+        raise HTTPException(status_code=400, detail="Empty body")
+
+    header_secret = request.headers.get("x-webhook-secret")
+    query_secret = request.query_params.get("secret") or request.query_params.get("token")
+    if not verify_whatsapp_signature(header_secret, query_secret):
+        logger.warning("WhatsApp webhook rejected: invalid signature")
+        raise HTTPException(status_code=401, detail="Invalid webhook signature")
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+
+    db = get_admin_db()
+    event_id = extract_event_id("whatsapp", body)
+    if dedupe(db, "whatsapp", payload, event_id):
+        return {"status": "duplicate"}
+
+    # Z-API format: { "phone": "5511999999999", "text": "...", "sender": "..." }
+    # Evolution API format: { "data": { "key": {...}, "message": {...} } }
+    # Normalize to get sender phone and message text
+
+    sender_phone = None
+    message_text = ""
+
+    if "phone" in body:
+        sender_phone = body.get("phone")
+        message_text = body.get("text", "") or (body.get("message", {}) or {}).get("text", "")
+    elif "data" in body:
+        data = body["data"]
+        msg = data.get("message", {})
+        sender_phone = msg.get("from", "").replace("@s.whatsapp.net", "").replace("@c.us", "")
+        message_text = msg.get("conversation", "") or ""
+        for ext in (msg.get("extendedTextMessage", {}) or {}).values():
+            if isinstance(ext, str):
+                message_text = ext
+                break
+
+    if not sender_phone:
+        logger.warning("WhatsApp webhook ignored: no sender phone")
+        return {"status": "ignored", "reason": "no sender phone"}
+
+    try:
+        # Find restaurant by the recipient phone (config_json->whatsapp)
+        restaurants_resp = (
+            db.from_("restaurants")
+            .select("id, name, slug, config_json")
+            .is_("deleted_at", "null")
+            .execute()
+        )
+
+        restaurant = None
+        recipient_phone = _get_recipient_phone(body)
+
+        for r in (restaurants_resp.data or []):
+            cfg = r.get("config_json") or {}
+            whatsapp = cfg.get("whatsapp", "")
+            integrations = cfg.get("integrations", {}) or {}
+            zapi_phone = integrations.get("zapi_phone", "")
+
+            if recipient_phone and (whatsapp == recipient_phone or zapi_phone == recipient_phone):
+                restaurant = r
+                break
+
+        if not restaurant:
+            logger.warning("No restaurant found for recipient phone: %s", recipient_phone)
+            return {"status": "ignored", "reason": "restaurant not found"}
+
+        restaurant_name = restaurant["name"]
+        slug = restaurant["slug"]
+        cfg = restaurant.get("config_json") or {}
+        bot_settings = cfg.get("bot_settings") or {}
+        greeting = bot_settings.get("greeting_message") or None
+        bot_mode = bot_settings.get("bot_mode", "simple")
+
+        if bot_mode == "interactive":
+            robo_url = os.environ.get("ROBO_API_URL", "http://localhost:8002")
+            try:
+                async with httpx.AsyncClient(timeout=15) as client:
+                    resp = await client.post(
+                        f"{robo_url}/robo/chat",
+                        json={
+                            "session_id": f"wa_{sender_phone}",
+                            "message": message_text,
+                            "restaurant_id": restaurant["id"],
+                            "restaurant_name": restaurant_name,
+                            "slug": slug,
+                            "source": "whatsapp",
+                        },
+                    )
+                if resp.status_code == 200:
+                    reply = resp.json().get("response", "")
+                    if reply:
+                        await send_text(phone=sender_phone, message=reply)
+                    return {"status": "replied", "to": sender_phone}
+            except Exception as e:
+                logger.warning("Failed to forward to robo-ia: %s", e)
+
+        await send_wa_menu_link(
+            phone=sender_phone,
+            restaurant_name=restaurant_name,
+            slug=slug,
+            domain=APP_DOMAIN,
+            source="whatsapp",
+            greeting=greeting,
+        )
+
+        return {"status": "sent", "to": sender_phone, "restaurant": restaurant_name}
+
+    except Exception as e:
+        logger.error("Error processing webhook: %s", e)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+def _get_recipient_phone(body: dict) -> str | None:
+    """Extract the recipient (restaurant's) phone from the webhook payload."""
+    # Z-API sends webhooks to a specific instance which is tied to a phone
+    # The phone can be in various places depending on provider
+    if "instanceId" in body:
+        return body.get("instancePhone")
+    if "data" in body and "instance" in body["data"]:
+        return body["data"]["instance"].get("phone")
+    return None
+
+
+# ==========================================
+# TELEGRAM WEBHOOK
+# ==========================================
+
+
+@router.post("/webhook/telegram")
+async def telegram_webhook(request: Request):
+    """
+    Recebe webhooks do Telegram Bot API.
+    Responde com link do cardápio digital + source=telegram.
+    """
+    payload = await request.body()
+    if not payload:
+        raise HTTPException(status_code=400, detail="Empty body")
+
+    token_header = request.headers.get("x-telegram-bot-api-secret-token", "")
+    if not verify_telegram_signature(token_header):
+        logger.warning("Telegram webhook rejected: invalid secret token")
+        raise HTTPException(status_code=401, detail="Invalid webhook secret token")
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+
+    db = get_admin_db()
+    event_id = extract_event_id("telegram", body)
+    if dedupe(db, "telegram", payload, event_id):
+        return {"status": "duplicate"}
+
+    # Telegram Update format: { "update_id": ..., "message": { "chat": { "id": ... }, "text": "..." } }
+    chat_id = None
+    message_text = ""
+    try:
+        msg = body.get("message", {})
+        chat_id = str(msg.get("chat", {}).get("id", ""))
+        message_text = msg.get("text", "")
+    except Exception:
+        pass
+
+    if not chat_id:
+        logger.warning("Telegram webhook ignored: no chat_id")
+        return {"status": "ignored", "reason": "no chat_id"}
+
+    try:
+        restaurants_resp = (
+            db.from_("restaurants")
+            .select("id, name, slug, config_json")
+            .is_("deleted_at", "null")
+            .execute()
+        )
+
+        # Require an explicit chat_id -> restaurant mapping.  There is no
+        # multi-tenant fallback: the webhook secret already scopes the bot.
+        restaurant = None
+        for r in (restaurants_resp.data or []):
+            cfg = r.get("config_json") or {}
+            integrations = cfg.get("integrations", {}) or {}
+            tg_chat = integrations.get("telegram_chat_id", "")
+            if tg_chat and str(tg_chat) == chat_id:
+                restaurant = r
+                break
+
+        if not restaurant:
+            logger.warning("Telegram webhook ignored: no restaurant mapped to chat %s", chat_id)
+            return {"status": "ignored", "reason": "restaurant not found"}
+
+        restaurant_name = restaurant["name"]
+        slug = restaurant["slug"]
+        cfg = restaurant.get("config_json") or {}
+        integrations = cfg.get("integrations", {}) or {}
+        bot_settings = cfg.get("bot_settings") or {}
+        greeting = bot_settings.get("greeting_message") or None
+        bot_mode = bot_settings.get("bot_mode", "simple")
+        bot_token = ""
+        if isinstance(integrations, list):
+            for i in integrations:
+                if i.get("id") == "telegram":
+                    bot_token = (i.get("fields") or {}).get("bot_token", "")
+        else:
+            bot_token = integrations.get("telegram_bot_token") or (integrations.get("fields") or {}).get("bot_token", "")
+
+        if bot_mode == "interactive" and bot_token:
+            robo_url = os.environ.get("ROBO_API_URL", "http://localhost:8002")
+            try:
+                async with httpx.AsyncClient(timeout=15) as client:
+                    resp = await client.post(
+                        f"{robo_url}/robo/chat",
+                        json={
+                            "session_id": f"tg_{chat_id}",
+                            "message": message_text,
+                            "restaurant_id": restaurant["id"],
+                            "restaurant_name": restaurant_name,
+                            "slug": slug,
+                            "source": "telegram",
+                        },
+                    )
+                if resp.status_code == 200:
+                    reply = resp.json().get("response", "")
+                    if reply:
+                        from telegram_bot import send_message as tg_send
+                        await tg_send(bot_token=bot_token, chat_id=chat_id, text=reply)
+                    return {"status": "replied", "to": chat_id}
+            except Exception as e:
+                logger.warning("Failed to forward to robo-ia: %s", e)
+
+        await send_tg_menu_link(
+            bot_token=bot_token or os.environ.get("TELEGRAM_BOT_TOKEN", ""),
+            chat_id=chat_id,
+            restaurant_name=restaurant_name,
+            slug=slug,
+            domain=APP_DOMAIN,
+            greeting=greeting,
+        )
+
+        return {"status": "sent", "to": chat_id, "restaurant": restaurant_name}
+
+    except Exception as e:
+        logger.error("Error processing Telegram webhook: %s", e)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ==========================================
+# FACEBOOK WEBHOOK (Meta Graph API)
+# ==========================================
+
+
+@router.post("/webhook/facebook")
+async def facebook_webhook(request: Request):
+    """Recebe webhooks do Facebook Messenger via Meta Graph API."""
+    payload = await request.body()
+    if not payload:
+        raise HTTPException(status_code=400, detail="Empty body")
+
+    signature_header = request.headers.get("x-hub-signature-256", "")
+    if not verify_meta_signature(payload, signature_header):
+        logger.warning("Facebook webhook rejected: invalid signature")
+        raise HTTPException(status_code=401, detail="Invalid webhook signature")
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+
+    db = get_admin_db()
+    event_id = extract_event_id("facebook", body)
+    if dedupe(db, "facebook", payload, event_id):
+        return {"status": "duplicate"}
+
+    if body.get("object") != "page":
+        return {"status": "ignored", "reason": "not a page subscription"}
+
+    for entry in body.get("entry", []):
+        page_id = entry.get("id", "")
+        for event in entry.get("messaging", []):
+            sender_id = event.get("sender", {}).get("id", "")
+            message_text = event.get("message", {}).get("text", "")
+            if not sender_id or not message_text:
+                continue
+
+            restaurants_resp = (
+                db.from_("restaurants")
+                .select("id, name, slug, config_json")
+                .is_("deleted_at", "null")
+                .execute()
+            )
+
+            restaurant = None
+            page_token = ""
+            for r in (restaurants_resp.data or []):
+                cfg = r.get("config_json") or {}
+                integrations = cfg.get("integrations", {}) or {}
+                if isinstance(integrations, list):
+                    for i in integrations:
+                        if i.get("id") == "facebook" and i.get("fields", {}).get("page_id") == page_id:
+                            restaurant = r
+                            page_token = (i.get("fields") or {}).get("page_token", "")
+                            break
+                else:
+                    fb = integrations.get("facebook", {})
+                    if fb.get("page_id") == page_id:
+                        restaurant = r
+                        page_token = fb.get("page_token", "")
+
+            if not restaurant:
+                logger.warning("No restaurant found for Facebook page: %s", page_id)
+                continue
+
+            restaurant_name = restaurant["name"]
+            slug = restaurant["slug"]
+            cfg = restaurant.get("config_json") or {}
+            bot_settings = cfg.get("bot_settings") or {}
+            greeting = bot_settings.get("greeting_message") or None
+            bot_mode = bot_settings.get("bot_mode", "simple")
+
+            if bot_mode == "interactive" and page_token:
+                robo_url = os.environ.get("ROBO_API_URL", "http://localhost:8002")
+                try:
+                    async with httpx.AsyncClient(timeout=15) as client:
+                        resp = await client.post(
+                            f"{robo_url}/robo/chat",
+                            json={
+                                "session_id": f"fb_{sender_id}",
+                                "message": message_text,
+                                "restaurant_id": restaurant["id"],
+                                "restaurant_name": restaurant_name,
+                                "slug": slug,
+                                "source": "facebook",
+                            },
+                        )
+                    if resp.status_code == 200:
+                        reply = resp.json().get("response", "")
+                        if reply:
+                            from meta import send_facebook_message as fb_send
+                            await fb_send(page_id=page_id, token=page_token, psid=sender_id, message=reply)
+                    continue
+                except Exception as e:
+                    logger.warning("Failed to forward to robo-ia: %s", e)
+
+            await send_facebook_menu_link(
+                page_id=page_id,
+                token=page_token,
+                psid=sender_id,
+                restaurant_name=restaurant_name,
+                slug=slug,
+                domain=APP_DOMAIN,
+                greeting=greeting,
+            )
+
+    return {"status": "ok"}
+
+
+@router.get("/webhook/facebook")
+async def facebook_webhook_verify(request: Request):
+    """Verificação do webhook do Facebook (handshake)."""
+    mode = request.query_params.get("hub.mode")
+    token = request.query_params.get("hub.verify_token")
+    challenge = request.query_params.get("hub.challenge")
+    expected = os.environ.get("META_VERIFY_TOKEN", "")
+    if mode == "subscribe" and expected and token == expected:
+        return int(challenge)
+    raise HTTPException(status_code=403, detail="Verification failed")
+
+
+# ==========================================
+# INSTAGRAM WEBHOOK (Meta Graph API)
+# ==========================================
+
+
+@router.post("/webhook/instagram")
+async def instagram_webhook(request: Request):
+    """Recebe webhooks do Instagram Direct via Meta Graph API."""
+    payload = await request.body()
+    if not payload:
+        raise HTTPException(status_code=400, detail="Empty body")
+
+    signature_header = request.headers.get("x-hub-signature-256", "")
+    if not verify_meta_signature(payload, signature_header):
+        logger.warning("Instagram webhook rejected: invalid signature")
+        raise HTTPException(status_code=401, detail="Invalid webhook signature")
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+
+    db = get_admin_db()
+    event_id = extract_event_id("instagram", body)
+    if dedupe(db, "instagram", payload, event_id):
+        return {"status": "duplicate"}
+
+    if body.get("object") != "instagram":
+        return {"status": "ignored", "reason": "not an instagram subscription"}
+
+    for entry in body.get("entry", []):
+        for event in entry.get("messaging", []):
+            sender_id = event.get("sender", {}).get("id", "")
+            message_text = event.get("message", {}).get("text", "")
+            if not sender_id or not message_text:
+                continue
+
+            restaurants_resp = (
+                db.from_("restaurants")
+                .select("id, name, slug, config_json")
+                .is_("deleted_at", "null")
+                .execute()
+            )
+
+            restaurant = None
+            business_id = ""
+            page_token = ""
+            for r in (restaurants_resp.data or []):
+                cfg = r.get("config_json") or {}
+                integrations = cfg.get("integrations", {}) or {}
+                if isinstance(integrations, list):
+                    for i in integrations:
+                        if i.get("id") == "instagram":
+                            restaurant = r
+                            business_id = (i.get("fields") or {}).get("business_id", "")
+                            page_token = (i.get("fields") or {}).get("page_token", "")
+                            break
+                else:
+                    ig = integrations.get("instagram", {})
+                    if ig.get("business_id"):
+                        restaurant = r
+                        business_id = ig.get("business_id")
+                        page_token = ig.get("page_token", "")
+
+            if not restaurant:
+                logger.warning("No restaurant found for Instagram business")
+                continue
+
+            restaurant_name = restaurant["name"]
+            slug = restaurant["slug"]
+            cfg = restaurant.get("config_json") or {}
+            bot_settings = cfg.get("bot_settings") or {}
+            greeting = bot_settings.get("greeting_message") or None
+            bot_mode = bot_settings.get("bot_mode", "simple")
+
+            if bot_mode == "interactive" and page_token:
+                robo_url = os.environ.get("ROBO_API_URL", "http://localhost:8002")
+                try:
+                    async with httpx.AsyncClient(timeout=15) as client:
+                        resp = await client.post(
+                            f"{robo_url}/robo/chat",
+                            json={
+                                "session_id": f"ig_{sender_id}",
+                                "message": message_text,
+                                "restaurant_id": restaurant["id"],
+                                "restaurant_name": restaurant_name,
+                                "slug": slug,
+                                "source": "instagram",
+                            },
+                        )
+                    if resp.status_code == 200:
+                        reply = resp.json().get("response", "")
+                        if reply:
+                            from meta import send_instagram_message as ig_send
+                            await ig_send(ig_business_id=business_id, token=page_token, igsid=sender_id, message=reply)
+                    continue
+                except Exception as e:
+                    logger.warning("Failed to forward to robo-ia: %s", e)
+
+            await send_instagram_menu_link(
+                ig_business_id=business_id,
+                token=page_token,
+                igsid=sender_id,
+                restaurant_name=restaurant_name,
+                slug=slug,
+                domain=APP_DOMAIN,
+                greeting=greeting,
+            )
+
+    return {"status": "ok"}
+
+
+@router.get("/webhook/instagram")
+async def instagram_webhook_verify(request: Request):
+    """Verificação do webhook do Instagram (handshake)."""
+    mode = request.query_params.get("hub.mode")
+    token = request.query_params.get("hub.verify_token")
+    challenge = request.query_params.get("hub.challenge")
+    expected = os.environ.get("META_VERIFY_TOKEN", "")
+    if mode == "subscribe" and expected and token == expected:
+        return int(challenge)
+    raise HTTPException(status_code=403, detail="Verification failed")
+
+
+# ==========================================
+# UBER EATS WEBHOOK
+# ==========================================
+
+
+@router.post("/webhook/ubereats")
+async def ubereats_webhook(request: Request):
+    """Recebe notificações do UberEats (pedidos, atualizações)."""
+    payload = await request.body()
+    if not payload:
+        raise HTTPException(status_code=400, detail="Empty body")
+
+    query_secret = request.query_params.get("secret") or request.query_params.get("token")
+    if not verify_ubereats_signature(query_secret):
+        logger.warning("UberEats webhook rejected: invalid signature")
+        raise HTTPException(status_code=401, detail="Invalid webhook signature")
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body")
+
+    db = get_admin_db()
+    event_id = extract_event_id("ubereats", body)
+    if dedupe(db, "ubereats", payload, event_id):
+        return {"status": "duplicate"}
+
+    event = body.get("event") or body.get("event_type") or ""
+    logger.info("UberEats webhook received: event=%s store_id=%s", event, body.get("store_id"))
+
+    if not event:
+        return {"status": "ignored", "reason": "no event type"}
+
+    order_data = body.get("data") or {}
+
+    # Find restaurant by UberEats store_id
+    restaurants_resp = (
+        db.from_("restaurants")
+        .select("id, name, slug, config_json")
+        .is_("deleted_at", "null")
+        .execute()
+    )
+
+    restaurant = None
+    for r in (restaurants_resp.data or []):
+        cfg = r.get("config_json") or {}
+        integrations = cfg.get("integrations", {}) or {}
+        if isinstance(integrations, list):
+            for i in integrations:
+                if i.get("id") == "uber_eats":
+                    fields = i.get("fields", {}) or {}
+                    if fields.get("store_id") == body.get("store_id"):
+                        restaurant = r
+                        break
+        else:
+            if integrations.get("uber_eats", {}).get("store_id") == body.get("store_id"):
+                restaurant = r
+
+    if not restaurant:
+        logger.warning("No restaurant found for UberEats store: %s", body.get("store_id"))
+        return {"status": "ignored", "reason": "restaurant not found"}
+
+    if "created" in event.lower() or "new" in event.lower():
+        external_id = order_data.get("order_id", "") or order_data.get("id", "")
+        total = order_data.get("total", 0) or order_data.get("total_cents", 0)
+        customer_name = order_data.get("customer", {}).get("name", "") or order_data.get("customer_name", "")
+
+        db.from_("orders").insert({
+            "restaurant_id": restaurant["id"],
+            "order_source": "uber_eats",
+            "status": "pending",
+            "customer_name": customer_name,
+            "total_cents": total if isinstance(total, int) else int(total * 100),
+            "external_id": external_id,
+            "notes": f"UberEats order {external_id}",
+        }).execute()
+
+        logger.info("UberEats order created for restaurant %s: %s", restaurant["id"], external_id)
+
+    return {"status": "ok"}
+
+
+# ==========================================
+# ABANDONED CART
+# ==========================================
+
+
+@router.post("/abandoned-cart/remind")
+async def abandoned_cart_remind(payload: AbandonedCartRequest, request: Request):
+    """Send an abandoned-cart WhatsApp reminder (internal callers only).
+
+    Security (item 4): this endpoint used to be public, so anyone could
+    make the restaurant instance message any phone with a link built from
+    caller-supplied slug/phone. It now fails closed without
+    ABANDONED_CART_API_KEY, requires X-Internal-Api-Key, resolves the
+    restaurant in the database and checks the slug against it, applies a
+    specific rate limit, and builds the link only from APP_DOMAIN plus the
+    slug stored for that restaurant (never the phone in the URL).
+
+    Persistence is part of the safety contract: the attempt must be
+    recorded in carts_abandoned before sending. That table was not found
+    in the live Supabase schema on 15/12/2026, so until its migration is
+    approved and applied this endpoint returns 503 and sends nothing,
+    instead of sending unaudited messages.
+    """
+    _require_abandoned_cart_api_key(request)
+    db = get_admin_db()
+
+    try:
+        rest_resp = (
+            db.from_("restaurants")
+            .select("id, slug, active")
+            .eq("id", payload.restaurant_id)
+            .eq("active", True)
+            .is_("deleted_at", "null")
+            .limit(1)
+            .execute()
+        )
+    except Exception as e:
+        logger.error(
+            "Abandoned cart restaurant lookup failed: %s", type(e).__name__
+        )
+        raise HTTPException(status_code=503, detail="Service unavailable") from None
+
+    if not rest_resp.data or rest_resp.data[0].get("slug") != payload.slug:
+        raise HTTPException(status_code=404, detail="Restaurant not found")
+
+    restaurant = rest_resp.data[0]
+    restaurant_id = restaurant["id"]
+    restaurant_slug = restaurant["slug"]
+
+    _check_abandoned_cart_rate_limit(restaurant_id, payload.customer_phone)
+
+    try:
+        db.from_("carts_abandoned").insert(
+            {
+                "restaurant_id": restaurant_id,
+                "customer_phone": payload.customer_phone,
+                "customer_name": payload.customer_name,
+                "item_count": payload.item_count,
+                "cart_total_cents": payload.cart_total_cents,
+                "items_summary": payload.items_summary or "",
+                "recovered": False,
+            }
+        ).execute()
+    except Exception as e:
+        logger.error(
+            "Abandoned cart record failed for restaurant %s: %s",
+            restaurant_id,
+            type(e).__name__,
+        )
+        raise HTTPException(status_code=503, detail="Service unavailable") from None
+
+    cart_url = f"{APP_DOMAIN.rstrip('/')}/{restaurant_slug}?cart_recovery=true"
+    item_label = "item" if payload.item_count == 1 else "itens"
+    message = (
+        f"Oi {_sanitize_whatsapp_name(payload.customer_name)}! 🛒\n\n"
+        f"Você deixou {payload.item_count} {item_label} no carrinho.\n"
+        f"Que tal finalizar seu pedido agora?\n\n"
+        f"{cart_url}\n\n"
+        f"Seu carrinho está guardado! 💛"
+    )
+
+    try:
+        await send_text(phone=payload.customer_phone, message=message)
+    except Exception as e:
+        logger.error(
+            "Abandoned cart WhatsApp failed for restaurant %s: %s",
+            restaurant_id,
+            type(e).__name__,
+        )
+        raise HTTPException(
+            status_code=502, detail="Failed to send message"
+        ) from None
+
+    return {"status": "sent"}
+
+
+# ==========================================
+# ORDERS — PUBLIC (no auth)
+# ==========================================
+
+
+@router.post("/orders/create")
+async def create_order(payload: CreateOrderRequest):
+    """Create a new order from the digital menu. Public endpoint — no auth.
+
+    Security (item 2): every monetary value is recalculated on the server
+    from the restaurant catalog. Client-sent prices, subtotal, delivery fee
+    and discount are ignored. Products, options, size, table and coupon are
+    all checked against the restaurant resolved by slug before any write.
+    Coupon usage is validated here but current_uses is not incremented:
+    without an RPC/transaction that increment cannot be atomic, so consuming
+    the coupon stays a documented limitation for the transaction item.
+    """
+    db = get_admin_db()
+
+    try:
+        rest_resp = (
+            db.from_("restaurants")
+            .select("id, name, slug, config_json, active")
+            .eq("slug", payload.restaurant_slug)
+            .eq("active", True)
+            .is_("deleted_at", "null")
+            .limit(1)
+            .execute()
+        )
+        if not rest_resp.data:
+            raise HTTPException(status_code=404, detail="Restaurant not found")
+
+        restaurant = rest_resp.data[0]
+        restaurant_id = restaurant["id"]
+        cfg = _restaurant_config(restaurant)
+
+        # --- Products: only this restaurant's active catalog counts. ---
+        product_ids = list(dict.fromkeys(item.product_id for item in payload.items))
+        prods_resp = (
+            db.from_("products")
+            .select("id, restaurant_id, name, price, promotional_price, active, deleted_at")
+            .in_("id", product_ids)
+            .eq("restaurant_id", restaurant_id)
+            .eq("active", True)
+            .is_("deleted_at", "null")
+            .execute()
+        )
+        products_by_id = {p["id"]: p for p in (prods_resp.data or [])}
+        if len(products_by_id) != len(product_ids):
+            raise HTTPException(status_code=400, detail="Invalid order item")
+
+        # --- Option groups/options for exactly these products. ---
+        groups_resp = (
+            db.from_("product_option_groups")
+            .select("id, product_id, name, min_selections, max_selections")
+            .in_("product_id", product_ids)
+            .execute()
+        )
+        groups = groups_resp.data or []
+        groups_by_id = {g["id"]: g for g in groups}
+        groups_by_product: dict[str, list[dict]] = {}
+        for group in groups:
+            groups_by_product.setdefault(group["product_id"], []).append(group)
+
+        options_by_id: dict[str, dict] = {}
+        if groups_by_id:
+            opts_resp = (
+                db.from_("product_options")
+                .select("id, group_id, name, price_addition")
+                .in_("group_id", list(groups_by_id))
+                .execute()
+            )
+            options_by_id = {o["id"]: o for o in (opts_resp.data or [])}
+
+        # --- Parse selections first, so sizes can be fetched in one query. ---
+        selections = []
+        size_ids = []
+        for item in payload.items:
+            try:
+                option_quantities, size_id = _extract_option_selection(item.options)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Invalid item options")
+            selections.append((option_quantities, size_id))
+            if size_id:
+                size_ids.append(size_id)
+
+        sizes_by_id: dict[str, dict] = {}
+        if size_ids:
+            sizes_resp = (
+                db.from_("menu_item_sizes")
+                .select("id, product_id, size_name, price, max_flavors")
+                .in_("id", list(dict.fromkeys(size_ids)))
+                .execute()
+            )
+            sizes_by_id = {s["id"]: s for s in (sizes_resp.data or [])}
+
+        # --- Price every line from the catalog. ---
+        subtotal = Decimal("0.00")
+        priced_items = []
+        for item, (option_quantities, size_id) in zip(payload.items, selections):
+            product = products_by_id[item.product_id]
+
+            price = _decimal_money(product.get("price"))
+            if price is None or price < 0:
+                raise HTTPException(status_code=400, detail="Invalid order item")
+            promotional = _decimal_money(product.get("promotional_price"))
+            unit_price = (
+                promotional
+                if promotional is not None and Decimal("0") < promotional < price
+                else price
+            )
+
+            sanitized_options = None
+            if size_id:
+                size = sizes_by_id.get(size_id)
+                if not size or size.get("product_id") != item.product_id:
+                    raise HTTPException(status_code=400, detail="Invalid item options")
+                size_price = _decimal_money(size.get("price"))
+                if size_price is None or size_price < 0:
+                    raise HTTPException(status_code=400, detail="Invalid item options")
+                unit_price = size_price
+                sanitized_options = {"size_id": size_id}
+
+            selected = []
+            counts_by_group: dict[str, int] = {}
+            for option_id, option_quantity in option_quantities.items():
+                option = options_by_id.get(option_id)
+                group = groups_by_id.get(option.get("group_id")) if option else None
+                if not option or not group or group.get("product_id") != item.product_id:
+                    raise HTTPException(status_code=400, detail="Invalid item options")
+                addition = _decimal_money(option.get("price_addition")) or Decimal("0.00")
+                if addition < 0:
+                    addition = Decimal("0.00")
+                unit_price += addition * option_quantity
+                counts_by_group[group["id"]] = (
+                    counts_by_group.get(group["id"], 0) + option_quantity
+                )
+                selected.append(
+                    {
+                        "id": option_id,
+                        "group_id": group["id"],
+                        "name": option.get("name"),
+                        "quantity": option_quantity,
+                        "price_addition": _money_float(addition),
+                    }
+                )
+
+            for group in groups_by_product.get(item.product_id, []):
+                count = counts_by_group.get(group["id"], 0)
+                min_selections = group.get("min_selections") or 0
+                max_selections = group.get("max_selections")
+                if count < min_selections:
+                    raise HTTPException(status_code=400, detail="Invalid item options")
+                if max_selections and count > max_selections:
+                    raise HTTPException(status_code=400, detail="Invalid item options")
+
+            if selected:
+                sanitized_options = {
+                    **(sanitized_options or {}),
+                    "option_ids": [entry["id"] for entry in selected],
+                    "options": selected,
+                }
+
+            unit_price = unit_price.quantize(_CENT, rounding=ROUND_HALF_UP)
+            line_total = (unit_price * item.quantity).quantize(
+                _CENT, rounding=ROUND_HALF_UP
+            )
+            subtotal += line_total
+            priced_items.append(
+                {
+                    "product_id": item.product_id,
+                    "product_name": product.get("name"),
+                    "quantity": item.quantity,
+                    "unit_price": _money_float(unit_price),
+                    "total_price": _money_float(line_total),
+                    "notes": item.notes,
+                    "options": sanitized_options,
+                }
+            )
+
+        subtotal = subtotal.quantize(_CENT, rounding=ROUND_HALF_UP)
+
+        # --- Table must belong to this restaurant. ---
+        if payload.table_id:
+            table_resp = (
+                db.from_("tables")
+                .select("id, restaurant_id")
+                .eq("id", payload.table_id)
+                .eq("restaurant_id", restaurant_id)
+                .limit(1)
+                .execute()
+            )
+            if not table_resp.data:
+                raise HTTPException(status_code=400, detail="Invalid table")
+
+        # --- Coupon is validated and priced on the server. ---
+        discount = Decimal("0.00")
+        coupon_code = (payload.coupon_code or "").strip().upper() or None
+        if coupon_code:
+            coupon_resp = (
+                db.from_("coupons")
+                .select(
+                    "id, code, restaurant_id, active, expires_at, max_uses, "
+                    "current_uses, min_order_value, discount_type, discount_value, deleted_at"
+                )
+                .eq("restaurant_id", restaurant_id)
+                .eq("code", coupon_code)
+                .is_("deleted_at", "null")
+                .limit(1)
+                .execute()
+            )
+            coupon = coupon_resp.data[0] if coupon_resp.data else None
+            if not coupon or not coupon.get("active"):
+                raise HTTPException(status_code=400, detail="Invalid coupon")
+            if coupon.get("expires_at"):
+                try:
+                    expires = datetime.fromisoformat(
+                        str(coupon["expires_at"]).replace("Z", "+00:00")
+                    )
+                except ValueError:
+                    raise HTTPException(status_code=400, detail="Invalid coupon")
+                if expires.tzinfo is None:
+                    expires = expires.replace(tzinfo=UTC)
+                if expires < datetime.now(UTC):
+                    raise HTTPException(status_code=400, detail="Invalid coupon")
+            max_uses = coupon.get("max_uses")
+            if max_uses is not None and (coupon.get("current_uses") or 0) >= max_uses:
+                raise HTTPException(status_code=400, detail="Invalid coupon")
+            min_order_value = _decimal_money(coupon.get("min_order_value"))
+            if min_order_value is not None and subtotal < min_order_value:
+                raise HTTPException(status_code=400, detail="Invalid coupon")
+
+            discount_value = _decimal_money(coupon.get("discount_value"))
+            if discount_value is None or discount_value < 0:
+                raise HTTPException(status_code=400, detail="Invalid coupon")
+            if coupon.get("discount_type") == "percentage":
+                if discount_value > 100:
+                    raise HTTPException(status_code=400, detail="Invalid coupon")
+                discount = (subtotal * discount_value / Decimal("100")).quantize(
+                    _CENT, rounding=ROUND_HALF_UP
+                )
+            elif coupon.get("discount_type") == "fixed":
+                discount = discount_value
+            else:
+                raise HTTPException(status_code=400, detail="Invalid coupon")
+            discount = min(discount, subtotal)
+
+        # --- Delivery fee and minimum order come from restaurant config. ---
+        delivery_fee = Decimal("0.00")
+        if payload.type == "delivery":
+            configured_fee = _decimal_money(cfg.get("delivery_fee"))
+            if configured_fee is not None and configured_fee > 0:
+                delivery_fee = configured_fee
+            min_order = _decimal_money(
+                cfg.get("min_order_value", cfg.get("min_order"))
+            )
+            if min_order is not None and min_order > 0 and subtotal < min_order:
+                raise HTTPException(status_code=400, detail="Minimum order not met")
+
+        total = (subtotal + delivery_fee - discount).quantize(
+            _CENT, rounding=ROUND_HALF_UP
+        )
+        if total < 0:
+            total = Decimal("0.00")
+
+        # --- Writes start only after every validation above passed. ---
+        customer_id = None
+        if payload.customer_phone:
+            try:
+                customer_data = {"restaurant_id": restaurant_id, "phone": payload.customer_phone}
+                if payload.customer_name:
+                    customer_data["name"] = payload.customer_name
+                if payload.customer_cpf:
+                    customer_data["cpf"] = payload.customer_cpf
+                cust_resp = (
+                    db.from_("customers")
+                    .upsert(customer_data, on_conflict="phone,restaurant_id")
+                    .execute()
+                )
+                if cust_resp.data:
+                    customer_id = cust_resp.data[0]["id"]
+            except Exception as exc:
+                logger.warning(
+                    "Failed to upsert customer: %s", type(exc).__name__
+                )
+
+        notes_parts = []
+        if payload.customer_name:
+            notes_parts.append(f"Cliente: {payload.customer_name}")
+        if payload.customer_phone:
+            notes_parts.append(f"Tel: {payload.customer_phone}")
+        if payload.notes:
+            notes_parts.append(payload.notes)
+        notes = " | ".join(notes_parts) if notes_parts else None
+
+        order_data = {
+            "restaurant_id": restaurant_id,
+            "type": payload.type,
+            "payment_method": payload.payment_method,
+            "status": "new",
+            "subtotal": _money_float(subtotal),
+            "delivery_fee": _money_float(delivery_fee),
+            "discount_amount": _money_float(discount),
+            "total": _money_float(total),
+            "order_source": payload.order_source,
+            "notes": notes,
+        }
+        if coupon_code:
+            order_data["coupon_code"] = coupon_code
+        if payload.customer_cpf:
+            order_data["customer_cpf"] = payload.customer_cpf
+        if customer_id:
+            order_data["customer_id"] = customer_id
+        if payload.table_id:
+            order_data["table_id"] = payload.table_id
+
+        order_resp = db.from_("orders").insert(order_data).execute()
+        if not order_resp.data:
+            raise HTTPException(status_code=500, detail="Failed to create order")
+
+        order = order_resp.data[0]
+        order_id = order["id"]
+
+        try:
+            items_data = [{"order_id": order_id, **entry} for entry in priced_items]
+            db.from_("order_items").insert(items_data).execute()
+        except Exception:
+            # Best-effort compensation until order+items can be one RPC
+            # transaction; never leave a priced order without its items.
+            try:
+                db.from_("orders").delete().eq("id", order_id).eq(
+                    "restaurant_id", restaurant_id
+                ).execute()
+            except Exception:
+                pass
+            raise
+
+        if payload.table_id:
+            try:
+                db.from_("tables").update({"status": "occupied"}).eq(
+                    "id", payload.table_id
+                ).eq("restaurant_id", restaurant_id).execute()
+            except Exception:
+                pass
+
+        return {
+            "message": "Order created successfully",
+            "order": order,
+            # Proof of ownership for GET /orders/{id}; the frontend
+            # stores it and sends it as X-Order-Tracking-Token.
+            # Null when ORDER_TRACKING_SECRET is not configured.
+            "tracking_token": _issue_order_tracking_token(order_id),
+        }
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error(
+            "Error creating order for slug=%s: %s",
+            payload.restaurant_slug,
+            type(exc).__name__,
+        )
+        raise HTTPException(status_code=500, detail="Failed to create order")
+
+
+@router.get("/orders/{order_id}")
+async def get_order(order_id: str, request: Request):
+    """Order tracking for the customer who created the order.
+
+    Requires the signed tracking token issued at creation, sent only in
+    the X-Order-Tracking-Token header. The response is minimized to what
+    tracking needs: no order notes (they can carry name/phone), no
+    delivery address, no CPF and no internal customer/restaurant ids.
+    """
+    _require_order_tracking_token(order_id, request)
+    db = get_admin_db()
+    try:
+        resp = (
+            db.from_("orders")
+            .select(
+                "id, status, type, total, subtotal, delivery_fee, "
+                "discount_amount, payment_method, payment_status, created_at"
+            )
+            .eq("id", order_id)
+            .is_("deleted_at", "null")
+            .limit(1)
+            .execute()
+        )
+        if not resp.data:
+            raise HTTPException(status_code=404, detail="Order not found")
+
+        row = resp.data[0]
+        # Whitelist again on the way out so a wider select or a future
+        # column can never leak customer data through this endpoint.
+        order = {
+            field: row.get(field)
+            for field in (
+                "id",
+                "status",
+                "type",
+                "total",
+                "subtotal",
+                "delivery_fee",
+                "discount_amount",
+                "payment_method",
+                "payment_status",
+                "created_at",
+            )
+        }
+
+        items_resp = (
+            db.from_("order_items")
+            .select("product_name, quantity, unit_price, total_price, notes")
+            .eq("order_id", order_id)
+            .execute()
+        )
+        order["items"] = [
+            {
+                field: item.get(field)
+                for field in (
+                    "product_name",
+                    "quantity",
+                    "unit_price",
+                    "total_price",
+                    "notes",
+                )
+            }
+            for item in (items_resp.data or [])
+        ]
+        return order
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Error reading order: %s", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="Failed to read order") from None
+
+# ==========================================
+# COUPONS — PUBLIC VALIDATION
+# ==========================================
+
+
+@router.post("/coupons/validate")
+async def validate_coupon(payload: CouponValidateRequest):
+    """Public coupon validation — called from the checkout page."""
+    db = get_admin_db()
+    resp = (
+        db.from_("coupons")
+        .select("*")
+        .eq("restaurant_id", payload.restaurant_id)
+        .eq("code", payload.code.upper())
+        .is_("deleted_at", "null")
+        .execute()
+    )
+
+    if not resp.data:
+        raise HTTPException(status_code=404, detail="Coupon not found")
+
+    coupon = resp.data[0]
+
+    if not coupon.get("active"):
+        raise HTTPException(status_code=400, detail="Coupon is inactive")
+
+    if coupon.get("expires_at"):
+        expires = datetime.fromisoformat(coupon["expires_at"].replace("Z", "+00:00"))
+        if expires < datetime.now(UTC):
+            raise HTTPException(status_code=400, detail="Coupon has expired")
+
+    if coupon.get("max_uses") and coupon.get("current_uses", 0) >= coupon["max_uses"]:
+        raise HTTPException(status_code=400, detail="Coupon usage limit reached")
+
+    if coupon.get("min_order_value") and payload.order_value < coupon["min_order_value"]:
+        raise HTTPException(
+            status_code=400,
+            detail=f'Minimum order value of R$ {coupon["min_order_value"]:.2f} not met',
+        )
+
+    discount_amount = (
+        (payload.order_value * coupon["discount_value"] / 100)
+        if coupon["discount_type"] == "percentage"
+        else min(coupon["discount_value"], payload.order_value)
+    )
+
+    return {
+        "valid": True,
+        "coupon_code": coupon["code"],
+        "discount_type": coupon["discount_type"],
+        "discount_value": coupon["discount_value"],
+        "discount_amount": round(discount_amount, 2),
+        "final_value": round(payload.order_value - discount_amount, 2),
+    }
+
+
+# ==========================================
+# CATALOG — PUBLIC
+# ==========================================
+
+
+@router.get("/catalog/{slug}")
+async def get_public_catalog(slug: str):
+    """Public catalog — returns restaurant info, categories, and products with sizes/options."""
+    db = get_admin_db()
+
+    rest_resp = (
+        db.from_("restaurants")
+        .select("id, name, slug, config_json")
+        .eq("slug", slug)
+        .eq("active", True)
+        .is_("deleted_at", "null")
+        .limit(1)
+        .execute()
+    )
+    if not rest_resp.data:
+        raise HTTPException(status_code=404, detail="Restaurant not found")
+
+    restaurant = rest_resp.data[0]
+    restaurant_id = restaurant["id"]
+
+    cfg = restaurant.get("config_json") or {}
+
+    def _public_url(u):
+        # URLs gravadas pelo backend em Docker podem apontar para host.docker.internal,
+        # que o browser do cliente não resolve; trocar pela porta mapeada local.
+        return (u or "").replace("host.docker.internal", "localhost")
+
+    restaurant["cover_image"] = _public_url(
+        cfg.get("cover_image") or cfg.get("delivery_cover") or cfg.get("cover_url") or ""
+    )
+    restaurant["logo"] = _public_url(cfg.get("logo") or cfg.get("logo_url") or "")
+    restaurant["delivery_info"] = {
+        "min_order": cfg.get("min_order_value", 0),
+        "delivery_fee": cfg.get("delivery_fee", 0),
+        "delivery_time": cfg.get("delivery_time", ""),
+        "working_hours": cfg.get("working_hours", ""),
+    }
+    if "config_json" in restaurant:
+        del restaurant["config_json"]
+
+    cats_resp = (
+        db.from_("categories")
+        .select("id, name, description, order, parent_id")
+        .eq("restaurant_id", restaurant_id)
+        .is_("deleted_at", "null")
+        .order("order")
+        .execute()
+    )
+    categories = cats_resp.data or []
+
+    prods_resp = (
+        db.from_("products")
+        .select("id, category_id, name, description, price, promotional_price, image_url, active, product_type, pizza_category_id, fractional_pricing_strategy, order")
+        .eq("restaurant_id", restaurant_id)
+        .eq("active", True)
+        .is_("deleted_at", "null")
+        .order("order")
+        .execute()
+    )
+    products_data = prods_resp.data or []
+
+    product_ids = [p["id"] for p in products_data]
+
+    sizes_by_product = {}
+    avail_by_product = {}
+    groups_by_product = {}
+
+    if product_ids:
+        sizes_resp = (
+            db.from_("menu_item_sizes")
+            .select("id, product_id, size_name, price, max_flavors")
+            .in_("product_id", product_ids)
+            .execute()
+        )
+        for s in sizes_resp.data or []:
+            sizes_by_product.setdefault(s["product_id"], []).append(s)
+
+        avail_resp = (
+            db.from_("product_availability")
+            .select("id, product_id, day_of_week, start_time, end_time")
+            .in_("product_id", product_ids)
+            .execute()
+        )
+        for a in avail_resp.data or []:
+            avail_by_product.setdefault(a["product_id"], []).append(a)
+
+        groups_resp = (
+            db.from_("product_option_groups")
+            .select("id, product_id, name, min_selections, max_selections")
+            .in_("product_id", product_ids)
+            .execute()
+        )
+        for g in groups_resp.data or []:
+            groups_by_product.setdefault(g["product_id"], []).append(g)
+
+        if groups_resp.data:
+            group_ids = [g["id"] for g in groups_resp.data]
+            opts_resp = (
+                db.from_("product_options")
+                .select("id, group_id, name, price_addition")
+                .in_("group_id", group_ids)
+                .execute()
+            )
+            opts_by_group = {}
+            for o in opts_resp.data or []:
+                opts_by_group.setdefault(o["group_id"], []).append(o)
+            for g in groups_resp.data:
+                g["options"] = opts_by_group.get(g["id"], [])
+
+    for p in products_data:
+        pid = p["id"]
+        p["price_cents"] = int(round(p["price"] * 100)) if p.get("price") else 0
+        p["promotional_price_cents"] = int(round(p["promotional_price"] * 100)) if p.get("promotional_price") else None
+        p["sizes"] = sizes_by_product.get(pid, [])
+        p["availability"] = avail_by_product.get(pid, [])
+        p["option_groups"] = groups_by_product.get(pid, [])
+
+    return {
+        "restaurant": restaurant,
+        "categories": categories,
+        "products": products_data,
+    }
+
+
+# ==========================================
+# PAYMENT HELPERS (server-side amount)
+# ==========================================
+
+# Order states that may still receive an online payment. Orders are created
+# with status="new" and no payment_status; "pending"/"unpaid" are accepted
+# for older rows. Paid, cancelled and completed orders are never payable
+# again through this endpoint.
+_PAYABLE_PAYMENT_STATUSES = {None, "", "pending", "unpaid", "awaiting_payment"}
+_NON_PAYABLE_ORDER_STATUSES = {"cancelled", "canceled", "completed", "delivered"}
+
+
+def _order_total_cents(order: dict) -> int | None:
+    total = _decimal_money(order.get("total"))
+    if total is None or total <= 0:
+        return None
+    return int((total * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _fetch_order(db, order_id: str) -> dict | None:
+    if not order_id or len(str(order_id)) > 100:
+        return None
+    resp = (
+        db.from_("orders")
+        .select("id, restaurant_id, total, payment_status, status, deleted_at")
+        .eq("id", order_id)
+        .is_("deleted_at", "null")
+        .limit(1)
+        .execute()
+    )
+    return resp.data[0] if resp.data else None
+
+
+def _is_payable_order(order: dict) -> bool:
+    if _order_total_cents(order) is None:
+        return False
+    if order.get("payment_status") not in _PAYABLE_PAYMENT_STATUSES:
+        return False
+    if str(order.get("status") or "").lower() in _NON_PAYABLE_ORDER_STATUSES:
+        return False
+    return True
+
+
+def _mark_order_paid_if_matches(
+    db, order_id: str, amount_cents, currency: str | None
+) -> str:
+    """Mark an order paid only when amount and currency match the stored total.
+
+    Returns one of: paid, already_paid, mismatch, not_payable, not_found.
+    Signed webhook events that do not match are acknowledged by the caller
+    with HTTP 200 so the provider does not retry a valid event forever;
+    they never change the order.
+    """
+    order = _fetch_order(db, order_id)
+    if not order:
+        return "not_found"
+    if order.get("payment_status") == "paid":
+        return "already_paid"
+    if not _is_payable_order(order):
+        return "not_payable"
+    try:
+        received_cents = int(amount_cents)
+    except (TypeError, ValueError):
+        return "mismatch"
+    if str(currency or "").lower() != "brl":
+        return "mismatch"
+    if received_cents != _order_total_cents(order):
+        return "mismatch"
+
+    query = (
+        db.from_("orders")
+        .update({"payment_status": "paid", "status": "preparing"})
+        .eq("id", order_id)
+    )
+    # Scope the transition to the status we just read, so a concurrent
+    # cancellation/completion is not overwritten blindly.
+    if order.get("status") is not None:
+        query = query.eq("status", order["status"])
+    query.execute()
+    return "paid"
+
+
+# ==========================================
+# PAYMENT ENDPOINTS
+# ==========================================
+
+
+@router.post("/payments/create")
+async def create_payment(payload: PaymentRequest):
+    """Create a payment for a stored order, priced by the server.
+
+    The client only chooses the provider and identifies the order. The
+    amount is always the stored order total in BRL; a divergent
+    amount_cents from the client is ignored. There is no confirmed
+    payments-table schema to record the attempt safely, so the attempt is
+    bound to the order through provider metadata/external_reference.
+    """
+    db = get_admin_db()
+    order = _fetch_order(db, payload.order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if not _is_payable_order(order):
+        raise HTTPException(status_code=409, detail="Order is not payable")
+
+    amount_cents = _order_total_cents(order)
+    if payload.amount_cents is not None and payload.amount_cents != amount_cents:
+        logger.warning(
+            "Ignoring divergent client payment amount for order %s", payload.order_id
+        )
+
+    if payload.provider == "stripe":
+        result = await create_stripe_checkout_session(
+            amount_cents=amount_cents,
+            order_id=payload.order_id,
+            description=payload.description,
+            customer_email=payload.customer_email,
+        )
+    else:  # mercadopago, enforced by the schema enum
+        result = await create_mercadopago_payment(
+            amount_cents=amount_cents,
+            order_id=payload.order_id,
+            description=payload.description,
+            customer_email=payload.customer_email,
+            customer_name=payload.customer_name,
+        )
+
+    if "error" in result:
+        logger.warning("Payment provider failed for order %s", payload.order_id)
+        raise HTTPException(status_code=502, detail="Payment provider unavailable")
+
+    return {
+        **result,
+        "order_id": payload.order_id,
+        "amount_cents": amount_cents,
+        "currency": "BRL",
+    }
+
+
+# ==========================================
+# PAYMENT WEBHOOKS
+# ==========================================
+
+
+@router.post("/webhook/stripe")
+async def stripe_webhook(request: Request):
+    """Handle Stripe payment webhook."""
+    from payments import verify_stripe_webhook
+
+    payload = await request.body()
+    sig_header = request.headers.get("stripe-signature", "")
+
+    event = await verify_stripe_webhook(payload, sig_header)
+    if event is None:
+        raise HTTPException(status_code=400, detail="Invalid signature")
+
+    db = get_admin_db()
+    event_id = extract_event_id("stripe", event)
+    if dedupe(db, "stripe", payload, event_id):
+        return {"status": "duplicate"}
+
+    event_type = event.get("type", "")
+    if event_type in ("payment_intent.succeeded", "checkout.session.completed"):
+        obj = (event.get("data") or {}).get("object") or {}
+        metadata = obj.get("metadata") or {}
+        order_id = metadata.get("order_id")
+        if event_type == "checkout.session.completed":
+            # Only a session Stripe itself reports as paid can settle.
+            if obj.get("payment_status") != "paid":
+                return {"status": "ok"}
+            amount_cents = obj.get("amount_total")
+        else:
+            amount_cents = obj.get("amount_received", obj.get("amount"))
+        if order_id:
+            outcome = _mark_order_paid_if_matches(
+                db, order_id, amount_cents, obj.get("currency")
+            )
+            if outcome == "paid":
+                logger.info("Payment succeeded for order %s", order_id)
+            elif outcome != "already_paid":
+                # Valid signed event, wrong amount/currency/order: ack it
+                # so Stripe does not retry forever, but never mark paid.
+                logger.warning(
+                    "Stripe payment not applied for order %s: %s", order_id, outcome
+                )
+
+    return {"status": "ok"}
+
+
+@router.post("/webhook/mercadopago")
+async def mercadopago_webhook(request: Request):
+    """Handle Mercado Pago IPN (Instant Payment Notification)."""
+    from payments import verify_mercadopago_webhook
+
+    payload = await request.body()
+    x_signature = request.headers.get("x-signature", "")
+    x_request_id = request.headers.get("x-request-id", "")
+
+    if not await verify_mercadopago_webhook(payload, x_signature, x_request_id):
+        raise HTTPException(status_code=400, detail="Invalid signature")
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+
+    db = get_admin_db()
+    event_id = extract_event_id("mercadopago", body)
+    if dedupe(db, "mercadopago", payload, event_id):
+        return {"status": "duplicate"}
+
+    # Mercado Pago sends topic=payment with resource=payment_id
+    topic = body.get("topic") or body.get("type", "")
+    if topic in ("payment", "merchant_order"):
+        resource_id = body.get("resource") or (body.get("data") or {}).get("id", "")
+        if resource_id:
+            headers = {
+                "Authorization": f"Bearer {os.environ.get('MERCADO_PAGO_ACCESS_TOKEN', '')}",
+            }
+            async with httpx.AsyncClient() as client:
+                resp = await client.get(
+                    f"https://api.mercadopago.com/v1/payments/{resource_id}", headers=headers
+                )
+                if resp.status_code == 200:
+                    payment = resp.json()
+                    if payment.get("status") == "approved":
+                        order_id = payment.get("external_reference", "")
+                        amount = _decimal_money(payment.get("transaction_amount"))
+                        amount_cents = (
+                            int(
+                                (amount * Decimal("100")).quantize(
+                                    Decimal("1"), rounding=ROUND_HALF_UP
+                                )
+                            )
+                            if amount is not None
+                            else None
+                        )
+                        if order_id:
+                            outcome = _mark_order_paid_if_matches(
+                                db,
+                                order_id,
+                                amount_cents,
+                                payment.get("currency_id"),
+                            )
+                            if outcome == "paid":
+                                logger.info(
+                                    "Mercado Pago payment approved for order %s",
+                                    order_id,
+                                )
+                            elif outcome != "already_paid":
+                                logger.warning(
+                                    "Mercado Pago payment not applied for order %s: %s",
+                                    order_id,
+                                    outcome,
+                                )
+
+    return {"status": "ok"}

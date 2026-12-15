@@ -1,0 +1,197 @@
+"""Webhook signature verification and idempotency helpers.
+
+Every provider webhook must be verified before being trusted and deduplicated
+so retries from the provider do not double-apply side effects.  We never log
+request bodies here — only provider/event ids.
+"""
+
+import hashlib
+import hmac
+import json
+import logging
+import os
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+
+def _constant_time_equals(a: str, b: str) -> bool:
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def _hash_sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _hmac_sha256_hex(secret: str, data: bytes) -> str:
+    return hmac.new(secret.encode("utf-8"), data, hashlib.sha256).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Signature verification (fail closed — a missing secret rejects the event)
+# ---------------------------------------------------------------------------
+
+
+def verify_meta_signature(payload: bytes, signature_header: str) -> bool:
+    """Verify Meta (Facebook/Instagram) ``X-Hub-Signature-256`` header."""
+    secret = os.environ.get("META_WEBHOOK_SECRET", "")
+    if not secret:
+        logger.warning("META_WEBHOOK_SECRET not set — rejecting Meta webhook")
+        return False
+    prefix = "sha256="
+    if not signature_header.startswith(prefix):
+        return False
+    expected = signature_header[len(prefix):]
+    return _constant_time_equals(expected, _hmac_sha256_hex(secret, payload))
+
+
+def verify_telegram_signature(token_header: str) -> bool:
+    """Verify Telegram ``X-Telegram-Bot-Api-Secret-Token`` header."""
+    secret = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "")
+    if not secret:
+        logger.warning("TELEGRAM_WEBHOOK_SECRET not set — rejecting Telegram webhook")
+        return False
+    return _constant_time_equals(token_header, secret)
+
+
+def verify_whatsapp_signature(header_secret: str | None, query_secret: str | None) -> bool:
+    """Verify WhatsApp provider webhook secret (Z-API / Evolution)."""
+    secret = os.environ.get("WHATSAPP_WEBHOOK_SECRET", "")
+    if not secret:
+        logger.warning("WHATSAPP_WEBHOOK_SECRET not set — rejecting WhatsApp webhook")
+        return False
+    return bool(
+        (header_secret and _constant_time_equals(header_secret, secret))
+        or (query_secret and _constant_time_equals(query_secret, secret))
+    )
+
+
+def verify_ubereats_signature(query_secret: str | None) -> bool:
+    """Verify Uber Eats webhook secret (passed as a query param)."""
+    secret = os.environ.get("UBEREATS_WEBHOOK_SECRET", "")
+    if not secret:
+        logger.warning("UBEREATS_WEBHOOK_SECRET not set — rejecting Uber Eats webhook")
+        return False
+    return bool(query_secret and _constant_time_equals(query_secret, secret))
+
+
+def verify_mercadopago_signature(payload: bytes, x_signature: str, x_request_id: str) -> bool:
+    """Verify Mercado Pago IPN signature.
+
+    Mercado Pago signs notifications with an ``x-signature`` header of the
+    form ``ts=<unix-ts>,v1=<hex-hmac>``.  The signed manifest is::
+
+        id:<data.id>;request-id:<x-request-id>;ts:<ts>;
+
+    where ``data.id`` is the notification id from the JSON body.
+    """
+    secret = os.environ.get("MERCADO_PAGO_WEBHOOK_SECRET", "")
+    if not secret:
+        logger.warning("MERCADO_PAGO_WEBHOOK_SECRET not set — rejecting Mercado Pago webhook")
+        return False
+    parts: dict[str, str] = {}
+    for piece in x_signature.split(","):
+        if "=" in piece:
+            k, _, v = piece.partition("=")
+            parts[k.strip()] = v.strip()
+    ts = parts.get("ts", "")
+    v1 = parts.get("v1", "")
+    if not (ts and v1):
+        return False
+    try:
+        body = json.loads(payload)
+        data_id = str((body.get("data") or {}).get("id", ""))
+    except (ValueError, TypeError):
+        return False
+    manifest = f"id:{data_id};request-id:{x_request_id};ts:{ts};"
+    return _constant_time_equals(v1, _hmac_sha256_hex(secret, manifest.encode("utf-8")))
+
+
+# ---------------------------------------------------------------------------
+# Idempotency (webhook_events table)
+# ---------------------------------------------------------------------------
+
+
+def _fallback_event_id(payload: bytes) -> str:
+    return _hash_sha256(payload)
+
+
+def extract_event_id(provider: str, body: Any) -> str:
+    """Return a stable external event id for the provider, or '' if unknown."""
+    if not isinstance(body, dict):
+        return ""
+    if provider == "stripe":
+        return str(body.get("id") or "")
+    if provider == "mercadopago":
+        data = body.get("data")
+        if isinstance(data, dict):
+            return str(data.get("id") or "")
+        return ""
+    if provider == "telegram":
+        return str(body.get("update_id") or "")
+    if provider == "whatsapp":
+        # Z-API: messageId / message_id ; Evolution: data.key.id
+        msg_id = body.get("messageId") or body.get("message_id") or body.get("id")
+        if msg_id:
+            return str(msg_id)
+        data = body.get("data")
+        if isinstance(data, dict):
+            key = data.get("key")
+            if isinstance(key, dict) and key.get("id"):
+                return str(key["id"])
+        return ""
+    if provider in ("facebook", "instagram"):
+        entries = body.get("entry") or []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            for ev in entry.get("messaging") or []:
+                if isinstance(ev, dict) and ev.get("message", {}).get("mid"):
+                    return str(ev["message"]["mid"])
+        return ""
+    if provider == "ubereats":
+        return str(body.get("order_id") or body.get("id") or "")
+    return ""
+
+
+def is_duplicate_event(db, provider: str, event_id: str) -> bool:
+    """Return True when this provider/event_id was already processed."""
+    if not event_id:
+        return False
+    try:
+        resp = (
+            db.from_("webhook_events")
+            .select("id")
+            .eq("provider", provider)
+            .eq("external_event_id", event_id)
+            .limit(1)
+            .execute()
+        )
+        return bool(resp.data)
+    except Exception:
+        logger.exception("webhook_events lookup failed for %s", provider)
+        return False
+
+
+def record_event(db, provider: str, event_id: str, payload: bytes) -> None:
+    """Persist a processed webhook event (payload hash only — never the body)."""
+    if not event_id:
+        event_id = _fallback_event_id(payload)
+    try:
+        db.from_("webhook_events").insert(
+            {
+                "provider": provider,
+                "external_event_id": event_id,
+                "payload_hash": _hash_sha256(payload),
+            }
+        ).execute()
+    except Exception:
+        logger.exception("webhook_events insert failed for %s", provider)
+
+
+def dedupe(db, provider: str, payload: bytes, event_id: str) -> bool:
+    """Check + record an event.  Returns True when it is a duplicate."""
+    if is_duplicate_event(db, provider, event_id):
+        return True
+    record_event(db, provider, event_id, payload)
+    return False
