@@ -1,6 +1,9 @@
+import json
 import logging
 import os
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from typing import Literal
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
@@ -60,36 +63,198 @@ class WebhookPayload(BaseModel):
 
 
 class OrderItemSchema(BaseModel):
-    product_id: str
-    product_name: str
-    quantity: int
-    unit_price: float
+    product_id: str = Field(..., min_length=1, max_length=100)
+    # Accepted only for backwards compatibility; the server always uses the
+    # product name and prices from the restaurant catalog.
+    product_name: str | None = Field(default=None, max_length=200)
+    quantity: int = Field(..., ge=1, le=99)
+    unit_price: float | None = None
     total_price: float | None = None
-    notes: str | None = None
+    notes: str | None = Field(default=None, max_length=500)
     options: dict | None = None
 
 
 class CreateOrderRequest(BaseModel):
-    restaurant_slug: str
-    customer_name: str | None = None
-    customer_phone: str | None = None
-    customer_cpf: str | None = None
-    type: str  # delivery, pickup, dine_in
-    table_id: str | None = None
-    payment_method: str | None = None
-    notes: str | None = None
-    order_source: str = "website"
-    items: list[OrderItemSchema]
+    restaurant_slug: str = Field(..., min_length=1, max_length=100)
+    customer_name: str | None = Field(default=None, max_length=200)
+    customer_phone: str | None = Field(default=None, max_length=30)
+    customer_cpf: str | None = Field(default=None, max_length=20)
+    type: Literal["delivery", "pickup", "dine_in"]
+    table_id: str | None = Field(default=None, max_length=100)
+    payment_method: (
+        Literal[
+            "pix",
+            "credit",
+            "debit",
+            "cash",
+            "card",
+            "delivery_cash",
+            "delivery_card",
+            "stripe",
+            "mercadopago",
+            "online",
+        ]
+        | None
+    ) = None
+    notes: str | None = Field(default=None, max_length=1000)
+    order_source: Literal[
+        "website",
+        "whatsapp",
+        "telegram",
+        "facebook",
+        "instagram",
+        "uber_eats",
+        "app",
+        "phone",
+        "counter",
+    ] = "website"
+    items: list[OrderItemSchema] = Field(..., min_length=1, max_length=50)
+    # Monetary values sent by the client are accepted only so old clients do
+    # not break. They never determine the order total; see create_order().
     subttotal: float | None = None
     delivery_fee: float | None = None
     discount_amount: float | None = None
-    coupon_code: str | None = None
+    coupon_code: str | None = Field(default=None, max_length=50)
 
 
 class CouponValidateRequest(BaseModel):
     code: str
     restaurant_id: str
     order_value: float
+
+
+
+# ==========================================
+# ORDER PRICING HELPERS (server-side)
+# ==========================================
+
+_CENT = Decimal("0.01")
+
+
+def _decimal_money(value) -> Decimal | None:
+    """Parse a catalog/config money value as Decimal reais, or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    if not amount.is_finite():
+        return None
+    return amount.quantize(_CENT, rounding=ROUND_HALF_UP)
+
+
+def _money_float(value: Decimal) -> float:
+    return float(value.quantize(_CENT, rounding=ROUND_HALF_UP))
+
+
+def _restaurant_config(restaurant: dict) -> dict:
+    cfg = restaurant.get("config_json") or {}
+    if isinstance(cfg, str):
+        try:
+            cfg = json.loads(cfg)
+        except (TypeError, ValueError):
+            return {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def _extract_option_selection(options) -> tuple[dict[str, int], str | None]:
+    """Extract option IDs from the supported, documented option shapes.
+
+    Supported shapes:
+      {"option_ids": ["..."]}
+      {"selected_options": [{"id": "...", "quantity": 1}, "..."]}
+      {"options": [...same as selected_options...]}
+      {"groups": [{"option_ids": [...]}, {"options": [...]}]}
+      any of the above plus {"size_id": "..."}
+
+    Prices embedded in the payload are ignored. Any other non-empty shape is
+    rejected instead of guessing, so an unknown option is never charged at a
+    client-supplied price.
+    """
+    if options is None or options == {}:
+        return {}, None
+    if not isinstance(options, dict):
+        raise ValueError("invalid options")
+
+    allowed_keys = {
+        "option_ids",
+        "selected_option_ids",
+        "selected_options",
+        "options",
+        "selections",
+        "groups",
+        "size_id",
+        "menu_item_size_id",
+    }
+    if set(options) - allowed_keys:
+        raise ValueError("invalid options")
+
+    size_id = options.get("size_id") or options.get("menu_item_size_id")
+    if size_id is not None and (
+        not isinstance(size_id, str) or not size_id.strip() or len(size_id) > 100
+    ):
+        raise ValueError("invalid size")
+
+    quantities: dict[str, int] = {}
+
+    def add_option(option_id, quantity=1):
+        if (
+            not isinstance(option_id, str)
+            or not option_id.strip()
+            or len(option_id) > 100
+            or isinstance(quantity, bool)
+            or not isinstance(quantity, int)
+            or quantity < 1
+            or quantity > 99
+        ):
+            raise ValueError("invalid option")
+        quantities[option_id] = quantities.get(option_id, 0) + quantity
+        if quantities[option_id] > 99:
+            raise ValueError("invalid option quantity")
+
+    def walk(value):
+        if isinstance(value, str):
+            add_option(value)
+            return
+        if isinstance(value, list):
+            if len(value) > 100:
+                raise ValueError("too many options")
+            for entry in value:
+                walk(entry)
+            return
+        if isinstance(value, dict):
+            option_id = value.get("option_id") or value.get("id")
+            # A group object has its own id; only treat id as an option id
+            # when the object is not carrying nested selections.
+            nested_keys = {
+                "option_ids",
+                "selected_option_ids",
+                "selected_options",
+                "options",
+                "selections",
+            }
+            if option_id and not (set(value) & nested_keys):
+                add_option(option_id, value.get("quantity", 1))
+                return
+            for key in nested_keys:
+                if key in value:
+                    walk(value[key])
+            return
+        raise ValueError("invalid option")
+
+    for key in (
+        "option_ids",
+        "selected_option_ids",
+        "selected_options",
+        "options",
+        "selections",
+        "groups",
+    ):
+        if key in options:
+            walk(options[key])
+
+    return quantities, size_id
 
 
 # ==========================================
@@ -742,83 +907,315 @@ async def abandoned_cart_remind(payload: AbandonedCartRequest):
 
 @router.post("/orders/create")
 async def create_order(payload: CreateOrderRequest):
-    """Create a new order from the digital menu. Public endpoint — no auth."""
+    """Create a new order from the digital menu. Public endpoint — no auth.
+
+    Security (item 2): every monetary value is recalculated on the server
+    from the restaurant catalog. Client-sent prices, subtotal, delivery fee
+    and discount are ignored. Products, options, size, table and coupon are
+    all checked against the restaurant resolved by slug before any write.
+    Coupon usage is validated here but current_uses is not incremented:
+    without an RPC/transaction that increment cannot be atomic, so consuming
+    the coupon stays a documented limitation for the transaction item.
+    """
     db = get_admin_db()
 
-    # Lookup restaurant by slug
-    rest_resp = (
-        db.from_("restaurants")
-        .select("id, name")
-        .eq("slug", payload.restaurant_slug)
-        .is_("deleted_at", "null")
-        .limit(1)
-        .execute()
-    )
-    if not rest_resp.data:
-        raise HTTPException(status_code=404, detail="Restaurant not found")
+    try:
+        rest_resp = (
+            db.from_("restaurants")
+            .select("id, name, slug, config_json, active")
+            .eq("slug", payload.restaurant_slug)
+            .eq("active", True)
+            .is_("deleted_at", "null")
+            .limit(1)
+            .execute()
+        )
+        if not rest_resp.data:
+            raise HTTPException(status_code=404, detail="Restaurant not found")
 
-    restaurant_id = rest_resp.data[0]["id"]
+        restaurant = rest_resp.data[0]
+        restaurant_id = restaurant["id"]
+        cfg = _restaurant_config(restaurant)
 
-    if not payload.items:
-        raise HTTPException(status_code=400, detail="Order must have at least one item")
+        # --- Products: only this restaurant's active catalog counts. ---
+        product_ids = list(dict.fromkeys(item.product_id for item in payload.items))
+        prods_resp = (
+            db.from_("products")
+            .select("id, restaurant_id, name, price, promotional_price, active, deleted_at")
+            .in_("id", product_ids)
+            .eq("restaurant_id", restaurant_id)
+            .eq("active", True)
+            .is_("deleted_at", "null")
+            .execute()
+        )
+        products_by_id = {p["id"]: p for p in (prods_resp.data or [])}
+        if len(products_by_id) != len(product_ids):
+            raise HTTPException(status_code=400, detail="Invalid order item")
 
-    subtotal = payload.subttotal or sum(
-        round((item.unit_price or 0) * (item.quantity or 1), 2) for item in payload.items
-    )
-    delivery_fee = payload.delivery_fee or 0
-    discount = payload.discount_amount or 0
-    total = round(subtotal + delivery_fee - discount, 2)
+        # --- Option groups/options for exactly these products. ---
+        groups_resp = (
+            db.from_("product_option_groups")
+            .select("id, product_id, name, min_selections, max_selections")
+            .in_("product_id", product_ids)
+            .execute()
+        )
+        groups = groups_resp.data or []
+        groups_by_id = {g["id"]: g for g in groups}
+        groups_by_product: dict[str, list[dict]] = {}
+        for group in groups:
+            groups_by_product.setdefault(group["product_id"], []).append(group)
 
-    # Upsert customer
-    customer_id = None
-    if payload.customer_phone:
-        try:
-            customer_data = {"restaurant_id": restaurant_id, "phone": payload.customer_phone}
-            if payload.customer_name:
-                customer_data["name"] = payload.customer_name
-            if payload.customer_cpf:
-                customer_data["cpf"] = payload.customer_cpf
-            cust_resp = (
-                db.from_("customers")
-                .upsert(customer_data, on_conflict="phone,restaurant_id")
+        options_by_id: dict[str, dict] = {}
+        if groups_by_id:
+            opts_resp = (
+                db.from_("product_options")
+                .select("id, group_id, name, price_addition")
+                .in_("group_id", list(groups_by_id))
                 .execute()
             )
-            if cust_resp.data:
-                customer_id = cust_resp.data[0]["id"]
-        except Exception as e:
-            logger.warning("Failed to upsert customer: %s", e)
+            options_by_id = {o["id"]: o for o in (opts_resp.data or [])}
 
-    notes_parts = []
-    if payload.customer_name:
-        notes_parts.append(f"Cliente: {payload.customer_name}")
-    if payload.customer_phone:
-        notes_parts.append(f"Tel: {payload.customer_phone}")
-    if payload.notes:
-        notes_parts.append(payload.notes)
-    notes = " | ".join(notes_parts) if notes_parts else None
+        # --- Parse selections first, so sizes can be fetched in one query. ---
+        selections = []
+        size_ids = []
+        for item in payload.items:
+            try:
+                option_quantities, size_id = _extract_option_selection(item.options)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Invalid item options")
+            selections.append((option_quantities, size_id))
+            if size_id:
+                size_ids.append(size_id)
 
-    order_data = {
-        "restaurant_id": restaurant_id,
-        "type": payload.type,
-        "payment_method": payload.payment_method,
-        "status": "new",
-        "subtotal": subtotal,
-        "delivery_fee": delivery_fee,
-        "discount_amount": discount,
-        "total": total,
-        "order_source": payload.order_source,
-        "notes": notes,
-    }
-    if payload.coupon_code:
-        order_data["coupon_code"] = payload.coupon_code.upper()
-    if payload.customer_cpf:
-        order_data["customer_cpf"] = payload.customer_cpf
-    if customer_id:
-        order_data["customer_id"] = customer_id
-    if payload.table_id:
-        order_data["table_id"] = payload.table_id
+        sizes_by_id: dict[str, dict] = {}
+        if size_ids:
+            sizes_resp = (
+                db.from_("menu_item_sizes")
+                .select("id, product_id, size_name, price, max_flavors")
+                .in_("id", list(dict.fromkeys(size_ids)))
+                .execute()
+            )
+            sizes_by_id = {s["id"]: s for s in (sizes_resp.data or [])}
 
-    try:
+        # --- Price every line from the catalog. ---
+        subtotal = Decimal("0.00")
+        priced_items = []
+        for item, (option_quantities, size_id) in zip(payload.items, selections):
+            product = products_by_id[item.product_id]
+
+            price = _decimal_money(product.get("price"))
+            if price is None or price < 0:
+                raise HTTPException(status_code=400, detail="Invalid order item")
+            promotional = _decimal_money(product.get("promotional_price"))
+            unit_price = (
+                promotional
+                if promotional is not None and Decimal("0") < promotional < price
+                else price
+            )
+
+            sanitized_options = None
+            if size_id:
+                size = sizes_by_id.get(size_id)
+                if not size or size.get("product_id") != item.product_id:
+                    raise HTTPException(status_code=400, detail="Invalid item options")
+                size_price = _decimal_money(size.get("price"))
+                if size_price is None or size_price < 0:
+                    raise HTTPException(status_code=400, detail="Invalid item options")
+                unit_price = size_price
+                sanitized_options = {"size_id": size_id}
+
+            selected = []
+            counts_by_group: dict[str, int] = {}
+            for option_id, option_quantity in option_quantities.items():
+                option = options_by_id.get(option_id)
+                group = groups_by_id.get(option.get("group_id")) if option else None
+                if not option or not group or group.get("product_id") != item.product_id:
+                    raise HTTPException(status_code=400, detail="Invalid item options")
+                addition = _decimal_money(option.get("price_addition")) or Decimal("0.00")
+                if addition < 0:
+                    addition = Decimal("0.00")
+                unit_price += addition * option_quantity
+                counts_by_group[group["id"]] = (
+                    counts_by_group.get(group["id"], 0) + option_quantity
+                )
+                selected.append(
+                    {
+                        "id": option_id,
+                        "group_id": group["id"],
+                        "name": option.get("name"),
+                        "quantity": option_quantity,
+                        "price_addition": _money_float(addition),
+                    }
+                )
+
+            for group in groups_by_product.get(item.product_id, []):
+                count = counts_by_group.get(group["id"], 0)
+                min_selections = group.get("min_selections") or 0
+                max_selections = group.get("max_selections")
+                if count < min_selections:
+                    raise HTTPException(status_code=400, detail="Invalid item options")
+                if max_selections and count > max_selections:
+                    raise HTTPException(status_code=400, detail="Invalid item options")
+
+            if selected:
+                sanitized_options = {
+                    **(sanitized_options or {}),
+                    "option_ids": [entry["id"] for entry in selected],
+                    "options": selected,
+                }
+
+            unit_price = unit_price.quantize(_CENT, rounding=ROUND_HALF_UP)
+            line_total = (unit_price * item.quantity).quantize(
+                _CENT, rounding=ROUND_HALF_UP
+            )
+            subtotal += line_total
+            priced_items.append(
+                {
+                    "product_id": item.product_id,
+                    "product_name": product.get("name"),
+                    "quantity": item.quantity,
+                    "unit_price": _money_float(unit_price),
+                    "total_price": _money_float(line_total),
+                    "notes": item.notes,
+                    "options": sanitized_options,
+                }
+            )
+
+        subtotal = subtotal.quantize(_CENT, rounding=ROUND_HALF_UP)
+
+        # --- Table must belong to this restaurant. ---
+        if payload.table_id:
+            table_resp = (
+                db.from_("tables")
+                .select("id, restaurant_id")
+                .eq("id", payload.table_id)
+                .eq("restaurant_id", restaurant_id)
+                .limit(1)
+                .execute()
+            )
+            if not table_resp.data:
+                raise HTTPException(status_code=400, detail="Invalid table")
+
+        # --- Coupon is validated and priced on the server. ---
+        discount = Decimal("0.00")
+        coupon_code = (payload.coupon_code or "").strip().upper() or None
+        if coupon_code:
+            coupon_resp = (
+                db.from_("coupons")
+                .select(
+                    "id, code, restaurant_id, active, expires_at, max_uses, "
+                    "current_uses, min_order_value, discount_type, discount_value, deleted_at"
+                )
+                .eq("restaurant_id", restaurant_id)
+                .eq("code", coupon_code)
+                .is_("deleted_at", "null")
+                .limit(1)
+                .execute()
+            )
+            coupon = coupon_resp.data[0] if coupon_resp.data else None
+            if not coupon or not coupon.get("active"):
+                raise HTTPException(status_code=400, detail="Invalid coupon")
+            if coupon.get("expires_at"):
+                try:
+                    expires = datetime.fromisoformat(
+                        str(coupon["expires_at"]).replace("Z", "+00:00")
+                    )
+                except ValueError:
+                    raise HTTPException(status_code=400, detail="Invalid coupon")
+                if expires.tzinfo is None:
+                    expires = expires.replace(tzinfo=UTC)
+                if expires < datetime.now(UTC):
+                    raise HTTPException(status_code=400, detail="Invalid coupon")
+            max_uses = coupon.get("max_uses")
+            if max_uses is not None and (coupon.get("current_uses") or 0) >= max_uses:
+                raise HTTPException(status_code=400, detail="Invalid coupon")
+            min_order_value = _decimal_money(coupon.get("min_order_value"))
+            if min_order_value is not None and subtotal < min_order_value:
+                raise HTTPException(status_code=400, detail="Invalid coupon")
+
+            discount_value = _decimal_money(coupon.get("discount_value"))
+            if discount_value is None or discount_value < 0:
+                raise HTTPException(status_code=400, detail="Invalid coupon")
+            if coupon.get("discount_type") == "percentage":
+                if discount_value > 100:
+                    raise HTTPException(status_code=400, detail="Invalid coupon")
+                discount = (subtotal * discount_value / Decimal("100")).quantize(
+                    _CENT, rounding=ROUND_HALF_UP
+                )
+            elif coupon.get("discount_type") == "fixed":
+                discount = discount_value
+            else:
+                raise HTTPException(status_code=400, detail="Invalid coupon")
+            discount = min(discount, subtotal)
+
+        # --- Delivery fee and minimum order come from restaurant config. ---
+        delivery_fee = Decimal("0.00")
+        if payload.type == "delivery":
+            configured_fee = _decimal_money(cfg.get("delivery_fee"))
+            if configured_fee is not None and configured_fee > 0:
+                delivery_fee = configured_fee
+            min_order = _decimal_money(
+                cfg.get("min_order_value", cfg.get("min_order"))
+            )
+            if min_order is not None and min_order > 0 and subtotal < min_order:
+                raise HTTPException(status_code=400, detail="Minimum order not met")
+
+        total = (subtotal + delivery_fee - discount).quantize(
+            _CENT, rounding=ROUND_HALF_UP
+        )
+        if total < 0:
+            total = Decimal("0.00")
+
+        # --- Writes start only after every validation above passed. ---
+        customer_id = None
+        if payload.customer_phone:
+            try:
+                customer_data = {"restaurant_id": restaurant_id, "phone": payload.customer_phone}
+                if payload.customer_name:
+                    customer_data["name"] = payload.customer_name
+                if payload.customer_cpf:
+                    customer_data["cpf"] = payload.customer_cpf
+                cust_resp = (
+                    db.from_("customers")
+                    .upsert(customer_data, on_conflict="phone,restaurant_id")
+                    .execute()
+                )
+                if cust_resp.data:
+                    customer_id = cust_resp.data[0]["id"]
+            except Exception as exc:
+                logger.warning(
+                    "Failed to upsert customer: %s", type(exc).__name__
+                )
+
+        notes_parts = []
+        if payload.customer_name:
+            notes_parts.append(f"Cliente: {payload.customer_name}")
+        if payload.customer_phone:
+            notes_parts.append(f"Tel: {payload.customer_phone}")
+        if payload.notes:
+            notes_parts.append(payload.notes)
+        notes = " | ".join(notes_parts) if notes_parts else None
+
+        order_data = {
+            "restaurant_id": restaurant_id,
+            "type": payload.type,
+            "payment_method": payload.payment_method,
+            "status": "new",
+            "subtotal": _money_float(subtotal),
+            "delivery_fee": _money_float(delivery_fee),
+            "discount_amount": _money_float(discount),
+            "total": _money_float(total),
+            "order_source": payload.order_source,
+            "notes": notes,
+        }
+        if coupon_code:
+            order_data["coupon_code"] = coupon_code
+        if payload.customer_cpf:
+            order_data["customer_cpf"] = payload.customer_cpf
+        if customer_id:
+            order_data["customer_id"] = customer_id
+        if payload.table_id:
+            order_data["table_id"] = payload.table_id
+
         order_resp = db.from_("orders").insert(order_data).execute()
         if not order_resp.data:
             raise HTTPException(status_code=500, detail="Failed to create order")
@@ -826,26 +1223,25 @@ async def create_order(payload: CreateOrderRequest):
         order = order_resp.data[0]
         order_id = order["id"]
 
-        items_data = [
-            {
-                "order_id": order_id,
-                "product_id": it.product_id,
-                "product_name": it.product_name,
-                "quantity": it.quantity,
-                "unit_price": it.unit_price,
-                "total_price": it.total_price or round(it.unit_price * it.quantity, 2),
-                "notes": it.notes,
-                "options": it.options,
-            }
-            for it in payload.items
-        ]
-        db.from_("order_items").insert(items_data).execute()
+        try:
+            items_data = [{"order_id": order_id, **entry} for entry in priced_items]
+            db.from_("order_items").insert(items_data).execute()
+        except Exception:
+            # Best-effort compensation until order+items can be one RPC
+            # transaction; never leave a priced order without its items.
+            try:
+                db.from_("orders").delete().eq("id", order_id).eq(
+                    "restaurant_id", restaurant_id
+                ).execute()
+            except Exception:
+                pass
+            raise
 
         if payload.table_id:
             try:
                 db.from_("tables").update({"status": "occupied"}).eq(
                     "id", payload.table_id
-                ).execute()
+                ).eq("restaurant_id", restaurant_id).execute()
             except Exception:
                 pass
 
@@ -853,8 +1249,13 @@ async def create_order(payload: CreateOrderRequest):
 
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error creating order: {e!s}")
+    except Exception as exc:
+        logger.error(
+            "Error creating order for slug=%s: %s",
+            payload.restaurant_slug,
+            type(exc).__name__,
+        )
+        raise HTTPException(status_code=500, detail="Failed to create order")
 
 
 @router.get("/orders/{order_id}")
