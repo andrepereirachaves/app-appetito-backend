@@ -10,7 +10,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 _CENT = Decimal("0.01")
 
 # Legacy rows may have missing/empty payment_status.
-_PAYABLE_PAYMENT_STATUSES = {None, "", "pending", "unpaid", "awaiting_payment"}
+_PAYABLE_PAYMENT_STATUSES = {None, "", "pending", "unpaid"}
 _NON_PAYABLE_ORDER_STATUSES = {"cancelled", "canceled", "completed", "delivered"}
 
 

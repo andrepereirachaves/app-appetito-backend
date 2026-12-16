@@ -10,6 +10,18 @@
 
 begin;
 
+-- Estado de pagamento persistido no pedido. Pedidos antigos com pagamento
+-- confirmado sao preservados como pagos; os demais iniciam pendentes.
+alter table public.orders
+  add column if not exists payment_status text not null default 'pending'
+  check (payment_status in ('pending', 'unpaid', 'paid', 'refunded', 'failed'));
+
+update public.orders
+set payment_status = case
+  when payment_confirmed_at is not null then 'paid'
+  else 'pending'
+end;
+
 create table if not exists public.payment_charges (
   id uuid primary key default gen_random_uuid(),
   order_id uuid not null references public.orders (id) on delete restrict,
