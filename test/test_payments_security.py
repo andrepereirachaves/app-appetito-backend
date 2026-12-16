@@ -1,7 +1,7 @@
 """Security item 3: payment amount is bound to the stored order.
 
-Payable states: payment_status in {None, "", "pending", "unpaid",
-"awaiting_payment"} and status not in {cancelled, canceled, completed,
+Payable states: payment_status in {None, "", "pending", "unpaid"}
+and status not in {cancelled, canceled, completed,
 delivered}, with total > 0. Everything else is rejected before any
 provider call. Signed webhooks whose amount/currency/order do not match
 are acknowledged with HTTP 200 (no provider retry loop) but never mark
