@@ -114,6 +114,9 @@ cp .env.example .env
 | `TELEGRAM_WEBHOOK_SECRET`     | ✅ (webhook) | Segredo `X-Telegram-Bot-Api-Secret-Token`; sem ele o webhook rejeita      |
 | `TELEGRAM_BOT_TOKEN`          | ❌           | Token do bot do Telegram                                                 |
 | `UBEREATS_WEBHOOK_SECRET`     | ✅ (webhook) | Segredo do webhook Uber Eats; sem ele o webhook rejeita                  |
+| `IFOOD_CLIENT_ID`             | ⚠️           | Client ID da aplicação centralizada iFood; usado somente pelo núcleo   |
+| `IFOOD_CLIENT_SECRET`         | ⚠️           | Client Secret da aplicação iFood e chave de assinatura do webhook       |
+| `IFOOD_POLLING_ENABLED`       | ❌           | Liga o polling de eventos iFood a cada 30 segundos (padrão: `false`)   |
 | `ROBO_API_URL`                | ❌           | URL interna do robô de atendimento (padrão: `http://localhost:8002`)     |
 | `ROBO_API_KEY`                | ❌           | Chave interna compartilhada com o robô (`X-Internal-Api-Key`)            |
 | `INTEGRATIONS_HEALTH_API_KEY` | ❌           | Chave interna opcional de `GET /internal/integrations/health` (`X-Internal-Api-Key`); sem ela o endpoint só aceita JWT de admin do restaurante |
@@ -350,6 +353,28 @@ POST /webhook/mercadopago
 Endpoint para receber notificações IPN do Mercado Pago. Deve ser configurado como `notification_url` na preference.
 
 Ao receber uma notificação de pagamento aprovado (`status: "approved"`), o pedido é atualizado no Supabase da mesma forma que o webhook do Stripe.
+
+### iFood centralizado (OC-08)
+
+O núcleo autentica a aplicação centralizada com `IFOOD_CLIENT_ID` e
+`IFOOD_CLIENT_SECRET`, mantém o token em cache e renova antes do vencimento.
+O polling fica desligado por padrão; para habilitá-lo, configure
+`IFOOD_POLLING_ENABLED=true`. Quando ligado, busca eventos a cada 30 segundos,
+registra o envelope em `external_events` e envia acknowledgment após a
+persistência. Falhas da integração não interrompem a criação de pedidos
+próprios. O vínculo `merchant_id` e o modo (`centralized` ou `local`) são
+configurados por restaurante pelo núcleo; as ações ficam bloqueadas para o
+núcleo quando o modo for `local`.
+
+O endpoint `POST /webhook/ifood` está preparado, mas não deve ser cadastrado
+no portal nesta fase. Após existir endpoint público HTTPS e aprovação para
+homologação: (1) definir a URL pública `/webhook/ifood` no aplicativo
+centralizado; (2) manter a validação `X-IFood-Signature` habilitada com o
+Client Secret guardado no ambiente do núcleo; (3) validar uma entrega de
+teste e confirmar o registro idempotente; (4) iniciar homologação no portal.
+Polling permanece o caminho oficial até essa ativação. A migration
+`20261217100000_ifood_centralized_orders.sql` é revisável e não deve ser
+aplicada sem aprovação do André/Muse.
 
 ---
 
