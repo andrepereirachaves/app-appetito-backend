@@ -434,13 +434,22 @@ def mark_error(
 
 
 def mark_ignored(
-    db, registration: EventRegistration, *, restaurant_id: str | None = None
+    db,
+    registration: EventRegistration,
+    *,
+    restaurant_id: str | None = None,
+    reason: str | None = None,
 ) -> bool:
-    """Marca o evento como ignorado (regra de negocio decidiu nao processar)."""
+    """Marca o evento como ignorado (regra de negocio decidiu nao processar).
+
+    ``reason`` e um codigo curto e seguro (ex.: ``amount_mismatch``) guardado
+    em ``mensagem_erro`` para auditoria; nunca recebe payload nem valor
+    sensivel.
+    """
     now = _utc_now()
     data: dict[str, Any] = {
         "status": STATUS_IGNORED,
-        "mensagem_erro": None,
+        "mensagem_erro": _summarize_error(reason) if reason else None,
         "processado_em": now,
         "atualizado_em": now,
     }
