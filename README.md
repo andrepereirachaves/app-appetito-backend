@@ -100,6 +100,9 @@ cp .env.example .env
 | `WHATSAPP_INSTANCE_TOKEN`     | ✅           | Token da instância Z-API                                                 |
 | `STRIPE_SECRET_KEY`           | ⚠️          | Chave secreta do Stripe (obrigatório se usar Stripe)                     |
 | `STRIPE_WEBHOOK_SECRET`       | ⚠️          | Secret para verificar webhooks do Stripe (`whsec_...`)                   |
+| `STRIPE_SUBSCRIPTION_PLANS_JSON` | ⚠️        | Catálogo JSON de planos SaaS e Stripe Price IDs recorrentes              |
+| `STRIPE_SUBSCRIPTION_TRIAL_DAYS` | ❌        | Dias de teste das novas assinaturas (padrão: 14)                         |
+| `STRIPE_SUBSCRIPTION_GRACE_DAYS` | ❌        | Tolerância de inadimplência antes da suspensão (padrão: 7)              |
 | `MERCADO_PAGO_ACCESS_TOKEN`   | ⚠️          | Access token do Mercado Pago (obrigatório se usar MP/Pix; teste ou produção conforme a credencial da conta, nunca no código) |
 | `MERCADO_PAGO_WEBHOOK_SECRET` | ⚠️          | Secret para verificar webhooks do Mercado Pago (sem ele o webhook rejeita) |
 | `PIX_PROVIDER`                | ❌           | Provedor da interface de pagamento Pix (vazio = `mercado_pago`; valor desconhecido falha fechado) |
@@ -392,6 +395,43 @@ Ao receber o evento `payment_intent.succeeded`, o pedido correspondente é atual
 - `status` → `"preparing"`
 
 > A verificação da assinatura é feita automaticamente via `STRIPE_WEBHOOK_SECRET`.
+
+### Assinatura recorrente do SaaS (OC-10)
+
+O Stripe é usado para a mensalidade do Appetito; cobranças Pix de pedidos
+continuam no Mercado Pago. O núcleo oferece `GET /subscriptions/plans`,
+`POST /subscriptions/checkout`, `GET /subscriptions/status`,
+`POST /subscriptions/change-plan` e `POST /subscriptions/cancel`. Os endpoints
+de conta exigem JWT de admin e membership em `users.restaurant_id`. Checkout é
+hospedado pelo Stripe; o Appetito não recebe nem encaminha dados de cartão.
+
+Configure `STRIPE_SUBSCRIPTION_PLANS_JSON` no ambiente do núcleo. O valor é um
+objeto JSON indexado por código do plano; cada entrada contém `name`,
+`amount_cents`, `currency` (`brl`) e `stripe_price_id` de um Price recorrente
+mensal já criado no Stripe. O código não fixa nomes nem preços. Os valores em
+validação são Essencial (R$ 59), Atendimento IA (R$ 119) e Completo (R$ 179),
+sem comissão por pedido; cadastre os respectivos Prices e mantenha esse mapa
+no ambiente/cofre, nunca no repositório. `STRIPE_SUBSCRIPTION_TRIAL_DAYS` e
+`STRIPE_SUBSCRIPTION_GRACE_DAYS` controlam o teste e a tolerância antes da
+suspensão automática.
+
+O mesmo `POST /webhook/stripe` processa pagamentos de pedidos e eventos de
+assinatura por meio do envelope idempotente de `external_events`. Configure no
+Stripe os eventos `checkout.session.completed`, `customer.subscription.*` e
+`invoice.created`, `invoice.finalized`, `invoice.paid`,
+`invoice.payment_failed`, `invoice.payment_action_required`, `invoice.voided`
+e `invoice.marked_uncollectible`. Assinaturas e faturas ficam vinculadas ao
+restaurante; moeda e valor da fatura são conferidos antes de atualizar o
+estado para ativo. Inadimplência muda o estado para `past_due`; um worker do
+núcleo suspende após a tolerância, e uma fatura paga válida reativa a conta.
+Troca de plano e cancelamento no fim do período registram data e efeito na
+tabela de histórico.
+
+Use somente credenciais rotacionadas, configuradas em `STRIPE_SECRET_KEY` e
+`STRIPE_WEBHOOK_SECRET`; credenciais que tenham viajado em arquivos anteriores
+não devem ser reutilizadas. A migration
+`20261217120000_create_stripe_subscriptions.sql` está escrita para revisão e
+não foi aplicada.
 
 ---
 

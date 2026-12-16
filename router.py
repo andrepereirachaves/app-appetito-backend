@@ -45,6 +45,15 @@ from order_payments import (
 import payment_provider
 from payment_provider import PaymentProviderError, PaymentProviderInvalidPayload
 from payments import create_mercadopago_payment, create_stripe_checkout_session
+from stripe_subscriptions import (
+    StripeSubscriptionProvider,
+    SubscriptionError,
+    cancel_subscription as cancel_saas_subscription,
+    change_plan as change_saas_plan,
+    create_checkout as create_subscription_checkout,
+    plan_catalog as stripe_subscription_plans,
+    process_webhook as process_subscription_webhook,
+)
 import pix_payments
 from pix_payments import PixPaymentError
 from telegram_bot import send_menu_link as send_tg_menu_link
@@ -283,6 +292,16 @@ class AbandonedCartRequest(BaseModel):
         if re.search(r"https?://|www\.", cleaned, flags=re.IGNORECASE):
             raise ValueError("links are not allowed in items summary")
         return cleaned or None
+
+
+class SubscriptionCheckoutRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    plan_code: str = Field(..., min_length=1, max_length=80)
+
+
+class SubscriptionPlanChangeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    plan_code: str = Field(..., min_length=1, max_length=80)
 
 
 class PaymentRequest(BaseModel):
@@ -2402,6 +2421,117 @@ async def refund_pix_payment(
 # ==========================================
 
 
+async def _require_subscription_admin(authorization: str | None) -> dict:
+    if not authorization:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    identity = await require_user(authorization)
+    if identity.get("role") != "admin" or not identity.get("restaurant_id"):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    return identity
+
+
+def _subscription_http_error(exc: SubscriptionError) -> HTTPException:
+    code = str(exc)
+    status = {
+        "plan_unavailable": 422,
+        "subscription_already_exists": 409,
+        "subscription_not_found": 404,
+        "subscription_state_conflict": 409,
+        "stripe_not_configured": 503,
+        "plan_configuration_mismatch": 503,
+        "plan_configuration_unavailable": 503,
+    }.get(code, 503)
+    return HTTPException(status_code=status, detail=code)
+
+
+@router.get("/subscriptions/plans")
+async def list_subscription_plans():
+    """Public plan display data; Stripe Price IDs stay on the server."""
+    return {
+        "plans": [
+            {key: plan[key] for key in ("code", "name", "amount_cents", "currency")}
+            for plan in stripe_subscription_plans().values()
+            if plan["active"]
+        ]
+    }
+
+
+@router.post("/subscriptions/checkout")
+async def subscription_checkout(
+    payload: SubscriptionCheckoutRequest,
+    authorization: str | None = Header(default=None),
+):
+    identity = await _require_subscription_admin(authorization)
+    try:
+        result = create_subscription_checkout(
+            get_admin_db(), StripeSubscriptionProvider(),
+            restaurant_id=identity["restaurant_id"],
+            email=identity.get("email"), plan_code=payload.plan_code,
+            app_domain=APP_DOMAIN,
+        )
+        if not result.get("checkout_url"):
+            raise SubscriptionError("stripe_checkout_failed")
+        return result
+    except SubscriptionError as exc:
+        raise _subscription_http_error(exc) from None
+
+
+@router.post("/subscriptions/change-plan")
+async def subscription_change_plan(
+    payload: SubscriptionPlanChangeRequest,
+    authorization: str | None = Header(default=None),
+):
+    identity = await _require_subscription_admin(authorization)
+    try:
+        return change_saas_plan(
+            get_admin_db(), StripeSubscriptionProvider(),
+            restaurant_id=identity["restaurant_id"], plan_code=payload.plan_code,
+        )
+    except SubscriptionError as exc:
+        raise _subscription_http_error(exc) from None
+
+
+@router.post("/subscriptions/cancel")
+async def subscription_cancel(authorization: str | None = Header(default=None)):
+    identity = await _require_subscription_admin(authorization)
+    try:
+        return cancel_saas_subscription(
+            get_admin_db(), StripeSubscriptionProvider(),
+            restaurant_id=identity["restaurant_id"],
+        )
+    except SubscriptionError as exc:
+        raise _subscription_http_error(exc) from None
+
+
+@router.get("/subscriptions/status")
+async def subscription_status(authorization: str | None = Header(default=None)):
+    identity = await _require_subscription_admin(authorization)
+    db = get_admin_db()
+    restaurant_id = identity["restaurant_id"]
+    restaurant = (db.from_("restaurants")
+                  .select("subscription_status, subscription_plan_code, subscription_past_due_since")
+                  .eq("id", restaurant_id).limit(1).execute())
+    subscription = (db.from_("restaurant_subscriptions")
+                    .select("status, current_period_end, trial_end, cancel_at_period_end, cancellation_effective_at")
+                    .eq("restaurant_id", restaurant_id).limit(1).execute())
+    invoices = (db.from_("subscription_invoices")
+                .select("stripe_invoice_id, amount_due, amount_paid, currency, status, due_at, paid_at, hosted_invoice_url, period_start, period_end")
+                .eq("restaurant_id", restaurant_id)
+                .order("created_at", desc=True).limit(12).execute())
+    restaurant_row = (getattr(restaurant, "data", None) or [{}])[0]
+    sub_row = (getattr(subscription, "data", None) or [{}])[0]
+    return {
+        "status": restaurant_row.get("subscription_status", "pending"),
+        "plan_code": restaurant_row.get("subscription_plan_code"),
+        "past_due_since": restaurant_row.get("subscription_past_due_since"),
+        "current_period_end": sub_row.get("current_period_end"),
+        "trial_end": sub_row.get("trial_end"),
+        "cancel_at_period_end": sub_row.get("cancel_at_period_end", False),
+        "cancellation_effective_at": sub_row.get("cancellation_effective_at"),
+        "invoices": getattr(invoices, "data", None) or [],
+    }
+
+
 @router.post("/webhook/stripe")
 async def stripe_webhook(request: Request):
     """Handle Stripe payment webhook."""
@@ -2432,6 +2562,18 @@ async def stripe_webhook(request: Request):
     )
     if registration.duplicate:
         return {"status": "duplicate"}
+
+    subscription_checkout_event = (
+        event_type == "checkout.session.completed"
+        and ((body.get("data") or {}).get("object") or {}).get("mode") == "subscription"
+    )
+    if (event_type.startswith("customer.subscription.")
+            or event_type.startswith("invoice.") or subscription_checkout_event):
+        subscription_result = process_subscription_webhook(db, body, registration)
+        if subscription_result == "error":
+            raise HTTPException(status_code=500, detail="Subscription event processing failed")
+        if subscription_result != "not_subscription":
+            return {"status": subscription_result}
 
     restaurant_id = None
     try:
