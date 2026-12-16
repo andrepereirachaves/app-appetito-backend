@@ -13,16 +13,25 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Literal
 
 import httpx
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from auth_router import require_user
 from database import get_admin_db
+from external_events import (
+    mark_error as mark_event_error,
+    mark_ignored as mark_event_ignored,
+    mark_processed as mark_event_processed,
+    register_event,
+    summarize_providers,
+)
 from meta import send_facebook_menu_link, send_instagram_menu_link
 from payments import create_mercadopago_payment, create_stripe_checkout_session
 from telegram_bot import send_menu_link as send_tg_menu_link
 from webhooks import (
-    dedupe,
+    dedupe,  # mantido para compatibilidade com testes existentes; rotas usam register_event
     extract_event_id,
+    extract_event_type,
     verify_meta_signature,
     verify_telegram_signature,
     verify_ubereats_signature,
@@ -71,6 +80,17 @@ def _require_abandoned_cart_api_key(request: Request) -> None:
     provided = request.headers.get("x-internal-api-key", "")
     if not provided or not hmac.compare_digest(provided, configured):
         raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def _internal_health_authorized(request: Request) -> bool:
+    """Chave interna opcional para o endpoint de saude das integracoes."""
+    configured = os.environ.get("INTEGRATIONS_HEALTH_API_KEY", "").strip()
+    if not configured:
+        return False
+    provided = request.headers.get("x-internal-api-key", "")
+    if not provided:
+        return False
+    return hmac.compare_digest(provided, configured)
 
 
 def _check_abandoned_cart_rate_limit(restaurant_id: str, phone: str) -> None:
@@ -475,6 +495,45 @@ async def health():
     return {"status": "ok", "service": "cardapiodigital"}
 
 
+@router.get("/internal/integrations/health")
+async def integrations_health(
+    request: Request, authorization: str | None = Header(default=None)
+):
+    """Saude das integracoes externas (admin do restaurante ou chave interna).
+
+    Retorna, por provedor: ultimo evento recebido, ultimo erro e contagem por
+    status nas ultimas 24h. Nunca inclui o payload bruto do evento.
+    """
+    restaurant_id = None
+    if not _internal_health_authorized(request):
+        if not authorization:
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        try:
+            identity = await require_user(authorization)
+        except HTTPException as exc:
+            if exc.status_code in (401, 403, 503):
+                raise HTTPException(status_code=401, detail="Unauthorized") from None
+            raise
+        except Exception:
+            raise HTTPException(status_code=401, detail="Unauthorized") from None
+        if identity.get("role") != "admin" or not identity.get("restaurant_id"):
+            raise HTTPException(status_code=403, detail="Forbidden")
+        restaurant_id = identity.get("restaurant_id")
+
+    try:
+        db = get_admin_db()
+    except Exception as exc:
+        logger.error("Integration health db unavailable: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=503, detail="Integration events unavailable"
+        ) from None
+
+    summary = summarize_providers(db, restaurant_id=restaurant_id)
+    if summary is None:
+        raise HTTPException(status_code=503, detail="Integration events unavailable")
+    return {"window_hours": 24, "provedores": summary}
+
+
 # ==========================================
 # WHATSAPP WEBHOOK
 # ==========================================
@@ -500,11 +559,18 @@ async def whatsapp_webhook(request: Request):
     try:
         body = await request.json()
     except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON body")
+        raise HTTPException(status_code=400, detail="Invalid JSON body") from None
 
     db = get_admin_db()
     event_id = extract_event_id("whatsapp", body)
-    if dedupe(db, "whatsapp", payload, event_id):
+    registration = register_event(
+        db,
+        provider="whatsapp",
+        event_type=extract_event_type("whatsapp", body),
+        external_id=event_id,
+        payload=body,
+    )
+    if registration.duplicate:
         return {"status": "duplicate"}
 
     # Z-API format: { "phone": "5511999999999", "text": "...", "sender": "..." }
@@ -513,25 +579,27 @@ async def whatsapp_webhook(request: Request):
 
     sender_phone = None
     message_text = ""
-
-    if "phone" in body:
-        sender_phone = body.get("phone")
-        message_text = body.get("text", "") or (body.get("message", {}) or {}).get("text", "")
-    elif "data" in body:
-        data = body["data"]
-        msg = data.get("message", {})
-        sender_phone = msg.get("from", "").replace("@s.whatsapp.net", "").replace("@c.us", "")
-        message_text = msg.get("conversation", "") or ""
-        for ext in (msg.get("extendedTextMessage", {}) or {}).values():
-            if isinstance(ext, str):
-                message_text = ext
-                break
-
-    if not sender_phone:
-        logger.warning("WhatsApp webhook ignored: no sender phone")
-        return {"status": "ignored", "reason": "no sender phone"}
+    restaurant_id = None
 
     try:
+        if "phone" in body:
+            sender_phone = body.get("phone")
+            message_text = body.get("text", "") or (body.get("message", {}) or {}).get("text", "")
+        elif "data" in body:
+            data = body["data"]
+            msg = data.get("message", {})
+            sender_phone = msg.get("from", "").replace("@s.whatsapp.net", "").replace("@c.us", "")
+            message_text = msg.get("conversation", "") or ""
+            for ext in (msg.get("extendedTextMessage", {}) or {}).values():
+                if isinstance(ext, str):
+                    message_text = ext
+                    break
+
+        if not sender_phone:
+            logger.warning("WhatsApp webhook ignored: no sender phone")
+            mark_event_ignored(db, registration)
+            return {"status": "ignored", "reason": "no sender phone"}
+
         # Find restaurant by the recipient phone (config_json->whatsapp)
         restaurants_resp = (
             db.from_("restaurants")
@@ -555,8 +623,10 @@ async def whatsapp_webhook(request: Request):
 
         if not restaurant:
             logger.warning("No restaurant found for recipient phone: %s", recipient_phone)
+            mark_event_ignored(db, registration)
             return {"status": "ignored", "reason": "restaurant not found"}
 
+        restaurant_id = restaurant["id"]
         restaurant_name = restaurant["name"]
         slug = restaurant["slug"]
         cfg = restaurant.get("config_json") or {}
@@ -585,6 +655,7 @@ async def whatsapp_webhook(request: Request):
                     reply = resp.json().get("response", "")
                     if reply:
                         await send_text(phone=sender_phone, message=reply)
+                    mark_event_processed(db, registration, restaurant_id=restaurant_id)
                     return {"status": "replied", "to": sender_phone}
             except Exception as e:
                 logger.warning("Failed to forward to robo-ia: %s", type(e).__name__)
@@ -598,11 +669,15 @@ async def whatsapp_webhook(request: Request):
             greeting=greeting,
         )
 
+        mark_event_processed(db, registration, restaurant_id=restaurant_id)
         return {"status": "sent", "to": sender_phone, "restaurant": restaurant_name}
 
     except Exception as e:
+        mark_event_error(
+            db, registration, type(e).__name__, restaurant_id=restaurant_id
+        )
         logger.error("Error processing webhook: %s", type(e).__name__)
-        raise HTTPException(status_code=500, detail="Internal server error")
+        raise HTTPException(status_code=500, detail="Internal server error") from None
 
 
 def _get_recipient_phone(body: dict) -> str | None:
@@ -639,11 +714,18 @@ async def telegram_webhook(request: Request):
     try:
         body = await request.json()
     except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON body")
+        raise HTTPException(status_code=400, detail="Invalid JSON body") from None
 
     db = get_admin_db()
     event_id = extract_event_id("telegram", body)
-    if dedupe(db, "telegram", payload, event_id):
+    registration = register_event(
+        db,
+        provider="telegram",
+        event_type=extract_event_type("telegram", body),
+        external_id=event_id,
+        payload=body,
+    )
+    if registration.duplicate:
         return {"status": "duplicate"}
 
     # Telegram Update format: { "update_id": ..., "message": { "chat": { "id": ... }, "text": "..." } }
@@ -658,8 +740,10 @@ async def telegram_webhook(request: Request):
 
     if not chat_id:
         logger.warning("Telegram webhook ignored: no chat_id")
+        mark_event_ignored(db, registration)
         return {"status": "ignored", "reason": "no chat_id"}
 
+    restaurant_id = None
     try:
         restaurants_resp = (
             db.from_("restaurants")
@@ -681,8 +765,10 @@ async def telegram_webhook(request: Request):
 
         if not restaurant:
             logger.warning("Telegram webhook ignored: no restaurant mapped to chat %s", chat_id)
+            mark_event_ignored(db, registration)
             return {"status": "ignored", "reason": "restaurant not found"}
 
+        restaurant_id = restaurant["id"]
         restaurant_name = restaurant["name"]
         slug = restaurant["slug"]
         cfg = restaurant.get("config_json") or {}
@@ -720,6 +806,7 @@ async def telegram_webhook(request: Request):
                     if reply:
                         from telegram_bot import send_message as tg_send
                         await tg_send(bot_token=bot_token, chat_id=chat_id, text=reply)
+                    mark_event_processed(db, registration, restaurant_id=restaurant_id)
                     return {"status": "replied", "to": chat_id}
             except Exception as e:
                 logger.warning("Failed to forward to robo-ia: %s", type(e).__name__)
@@ -733,11 +820,15 @@ async def telegram_webhook(request: Request):
             greeting=greeting,
         )
 
+        mark_event_processed(db, registration, restaurant_id=restaurant_id)
         return {"status": "sent", "to": chat_id, "restaurant": restaurant_name}
 
     except Exception as e:
+        mark_event_error(
+            db, registration, type(e).__name__, restaurant_id=restaurant_id
+        )
         logger.error("Error processing Telegram webhook: %s", type(e).__name__)
-        raise HTTPException(status_code=500, detail="Internal server error")
+        raise HTTPException(status_code=500, detail="Internal server error") from None
 
 
 # ==========================================
@@ -760,96 +851,121 @@ async def facebook_webhook(request: Request):
     try:
         body = await request.json()
     except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON body")
+        raise HTTPException(status_code=400, detail="Invalid JSON body") from None
 
     db = get_admin_db()
-    event_id = extract_event_id("facebook", body)
-    if dedupe(db, "facebook", payload, event_id):
+    event_id = extract_event_id("meta", body)
+    registration = register_event(
+        db,
+        provider="meta",
+        event_type=extract_event_type("meta", body),
+        external_id=event_id,
+        payload=body,
+    )
+    if registration.duplicate:
         return {"status": "duplicate"}
 
-    if body.get("object") != "page":
-        return {"status": "ignored", "reason": "not a page subscription"}
+    restaurant_id = None
+    handled = False
+    try:
+        if body.get("object") != "page":
+            mark_event_ignored(db, registration)
+            return {"status": "ignored", "reason": "not a page subscription"}
 
-    for entry in body.get("entry", []):
-        page_id = entry.get("id", "")
-        for event in entry.get("messaging", []):
-            sender_id = event.get("sender", {}).get("id", "")
-            message_text = event.get("message", {}).get("text", "")
-            if not sender_id or not message_text:
-                continue
-
-            restaurants_resp = (
-                db.from_("restaurants")
-                .select("id, name, slug, config_json")
-                .is_("deleted_at", "null")
-                .execute()
-            )
-
-            restaurant = None
-            page_token = ""
-            for r in (restaurants_resp.data or []):
-                cfg = r.get("config_json") or {}
-                integrations = cfg.get("integrations", {}) or {}
-                if isinstance(integrations, list):
-                    for i in integrations:
-                        if i.get("id") == "facebook" and i.get("fields", {}).get("page_id") == page_id:
-                            restaurant = r
-                            page_token = (i.get("fields") or {}).get("page_token", "")
-                            break
-                else:
-                    fb = integrations.get("facebook", {})
-                    if fb.get("page_id") == page_id:
-                        restaurant = r
-                        page_token = fb.get("page_token", "")
-
-            if not restaurant:
-                logger.warning("No restaurant found for Facebook page: %s", page_id)
-                continue
-
-            restaurant_name = restaurant["name"]
-            slug = restaurant["slug"]
-            cfg = restaurant.get("config_json") or {}
-            bot_settings = cfg.get("bot_settings") or {}
-            greeting = bot_settings.get("greeting_message") or None
-            bot_mode = bot_settings.get("bot_mode", "simple")
-
-            robo_headers = _robo_headers()
-            if bot_mode == "interactive" and page_token and robo_headers:
-                robo_url = os.environ.get("ROBO_API_URL", "http://localhost:8002")
-                try:
-                    async with httpx.AsyncClient(timeout=15) as client:
-                        resp = await client.post(
-                            f"{robo_url}/robo/chat",
-                            headers=robo_headers,
-                            json={
-                                "session_id": f"fb_{sender_id}",
-                                "message": message_text,
-                                "restaurant_id": restaurant["id"],
-                                "restaurant_name": restaurant_name,
-                                "slug": slug,
-                                "source": "facebook",
-                            },
-                        )
-                    if resp.status_code == 200:
-                        reply = resp.json().get("response", "")
-                        if reply:
-                            from meta import send_facebook_message as fb_send
-                            await fb_send(page_id=page_id, token=page_token, psid=sender_id, message=reply)
+        for entry in body.get("entry", []):
+            page_id = entry.get("id", "")
+            for event in entry.get("messaging", []):
+                sender_id = event.get("sender", {}).get("id", "")
+                message_text = event.get("message", {}).get("text", "")
+                if not sender_id or not message_text:
                     continue
-                except Exception as e:
-                    logger.warning("Failed to forward to robo-ia: %s", type(e).__name__)
 
-            await send_facebook_menu_link(
-                page_id=page_id,
-                token=page_token,
-                psid=sender_id,
-                restaurant_name=restaurant_name,
-                slug=slug,
-                domain=APP_DOMAIN,
-                greeting=greeting,
-            )
+                restaurants_resp = (
+                    db.from_("restaurants")
+                    .select("id, name, slug, config_json")
+                    .is_("deleted_at", "null")
+                    .execute()
+                )
 
-    return {"status": "ok"}
+                restaurant = None
+                page_token = ""
+                for r in (restaurants_resp.data or []):
+                    cfg = r.get("config_json") or {}
+                    integrations = cfg.get("integrations", {}) or {}
+                    if isinstance(integrations, list):
+                        for i in integrations:
+                            if i.get("id") == "facebook" and i.get("fields", {}).get("page_id") == page_id:
+                                restaurant = r
+                                page_token = (i.get("fields") or {}).get("page_token", "")
+                                break
+                    else:
+                        fb = integrations.get("facebook", {})
+                        if fb.get("page_id") == page_id:
+                            restaurant = r
+                            page_token = fb.get("page_token", "")
+
+                if not restaurant:
+                    logger.warning("No restaurant found for Facebook page: %s", page_id)
+                    continue
+
+                restaurant_id = restaurant["id"]
+                restaurant_name = restaurant["name"]
+                slug = restaurant["slug"]
+                cfg = restaurant.get("config_json") or {}
+                bot_settings = cfg.get("bot_settings") or {}
+                greeting = bot_settings.get("greeting_message") or None
+                bot_mode = bot_settings.get("bot_mode", "simple")
+
+                robo_headers = _robo_headers()
+                if bot_mode == "interactive" and page_token and robo_headers:
+                    robo_url = os.environ.get("ROBO_API_URL", "http://localhost:8002")
+                    try:
+                        async with httpx.AsyncClient(timeout=15) as client:
+                            resp = await client.post(
+                                f"{robo_url}/robo/chat",
+                                headers=robo_headers,
+                                json={
+                                    "session_id": f"fb_{sender_id}",
+                                    "message": message_text,
+                                    "restaurant_id": restaurant["id"],
+                                    "restaurant_name": restaurant_name,
+                                    "slug": slug,
+                                    "source": "facebook",
+                                },
+                            )
+                        if resp.status_code == 200:
+                            reply = resp.json().get("response", "")
+                            if reply:
+                                from meta import send_facebook_message as fb_send
+                                await fb_send(page_id=page_id, token=page_token, psid=sender_id, message=reply)
+                        handled = True
+                        continue
+                    except Exception as e:
+                        logger.warning("Failed to forward to robo-ia: %s", type(e).__name__)
+
+                await send_facebook_menu_link(
+                    page_id=page_id,
+                    token=page_token,
+                    psid=sender_id,
+                    restaurant_name=restaurant_name,
+                    slug=slug,
+                    domain=APP_DOMAIN,
+                    greeting=greeting,
+                )
+                handled = True
+
+        if handled:
+            mark_event_processed(db, registration, restaurant_id=restaurant_id)
+        else:
+            mark_event_ignored(db, registration, restaurant_id=restaurant_id)
+        return {"status": "ok"}
+
+    except Exception as e:
+        mark_event_error(
+            db, registration, type(e).__name__, restaurant_id=restaurant_id
+        )
+        logger.error("Error processing Facebook webhook: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Internal server error") from None
 
 
 @router.get("/webhook/facebook")
@@ -884,98 +1000,123 @@ async def instagram_webhook(request: Request):
     try:
         body = await request.json()
     except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON body")
+        raise HTTPException(status_code=400, detail="Invalid JSON body") from None
 
     db = get_admin_db()
-    event_id = extract_event_id("instagram", body)
-    if dedupe(db, "instagram", payload, event_id):
+    event_id = extract_event_id("meta", body)
+    registration = register_event(
+        db,
+        provider="meta",
+        event_type=extract_event_type("meta", body),
+        external_id=event_id,
+        payload=body,
+    )
+    if registration.duplicate:
         return {"status": "duplicate"}
 
-    if body.get("object") != "instagram":
-        return {"status": "ignored", "reason": "not an instagram subscription"}
+    restaurant_id = None
+    handled = False
+    try:
+        if body.get("object") != "instagram":
+            mark_event_ignored(db, registration)
+            return {"status": "ignored", "reason": "not an instagram subscription"}
 
-    for entry in body.get("entry", []):
-        for event in entry.get("messaging", []):
-            sender_id = event.get("sender", {}).get("id", "")
-            message_text = event.get("message", {}).get("text", "")
-            if not sender_id or not message_text:
-                continue
-
-            restaurants_resp = (
-                db.from_("restaurants")
-                .select("id, name, slug, config_json")
-                .is_("deleted_at", "null")
-                .execute()
-            )
-
-            restaurant = None
-            business_id = ""
-            page_token = ""
-            for r in (restaurants_resp.data or []):
-                cfg = r.get("config_json") or {}
-                integrations = cfg.get("integrations", {}) or {}
-                if isinstance(integrations, list):
-                    for i in integrations:
-                        if i.get("id") == "instagram":
-                            restaurant = r
-                            business_id = (i.get("fields") or {}).get("business_id", "")
-                            page_token = (i.get("fields") or {}).get("page_token", "")
-                            break
-                else:
-                    ig = integrations.get("instagram", {})
-                    if ig.get("business_id"):
-                        restaurant = r
-                        business_id = ig.get("business_id")
-                        page_token = ig.get("page_token", "")
-
-            if not restaurant:
-                logger.warning("No restaurant found for Instagram business")
-                continue
-
-            restaurant_name = restaurant["name"]
-            slug = restaurant["slug"]
-            cfg = restaurant.get("config_json") or {}
-            bot_settings = cfg.get("bot_settings") or {}
-            greeting = bot_settings.get("greeting_message") or None
-            bot_mode = bot_settings.get("bot_mode", "simple")
-
-            robo_headers = _robo_headers()
-            if bot_mode == "interactive" and page_token and robo_headers:
-                robo_url = os.environ.get("ROBO_API_URL", "http://localhost:8002")
-                try:
-                    async with httpx.AsyncClient(timeout=15) as client:
-                        resp = await client.post(
-                            f"{robo_url}/robo/chat",
-                            headers=robo_headers,
-                            json={
-                                "session_id": f"ig_{sender_id}",
-                                "message": message_text,
-                                "restaurant_id": restaurant["id"],
-                                "restaurant_name": restaurant_name,
-                                "slug": slug,
-                                "source": "instagram",
-                            },
-                        )
-                    if resp.status_code == 200:
-                        reply = resp.json().get("response", "")
-                        if reply:
-                            from meta import send_instagram_message as ig_send
-                            await ig_send(ig_business_id=business_id, token=page_token, igsid=sender_id, message=reply)
+        for entry in body.get("entry", []):
+            for event in entry.get("messaging", []):
+                sender_id = event.get("sender", {}).get("id", "")
+                message_text = event.get("message", {}).get("text", "")
+                if not sender_id or not message_text:
                     continue
-                except Exception as e:
-                    logger.warning("Failed to forward to robo-ia: %s", type(e).__name__)
 
-            await send_instagram_menu_link(
-                ig_business_id=business_id,
-                token=page_token,
-                igsid=sender_id,
-                restaurant_name=restaurant_name,
-                slug=slug,
-                domain=APP_DOMAIN,
-                greeting=greeting,
-            )
+                restaurants_resp = (
+                    db.from_("restaurants")
+                    .select("id, name, slug, config_json")
+                    .is_("deleted_at", "null")
+                    .execute()
+                )
 
-    return {"status": "ok"}
+                restaurant = None
+                business_id = ""
+                page_token = ""
+                for r in (restaurants_resp.data or []):
+                    cfg = r.get("config_json") or {}
+                    integrations = cfg.get("integrations", {}) or {}
+                    if isinstance(integrations, list):
+                        for i in integrations:
+                            if i.get("id") == "instagram":
+                                restaurant = r
+                                business_id = (i.get("fields") or {}).get("business_id", "")
+                                page_token = (i.get("fields") or {}).get("page_token", "")
+                                break
+                    else:
+                        ig = integrations.get("instagram", {})
+                        if ig.get("business_id"):
+                            restaurant = r
+                            business_id = ig.get("business_id")
+                            page_token = ig.get("page_token", "")
+
+                if not restaurant:
+                    logger.warning("No restaurant found for Instagram business")
+                    continue
+
+                restaurant_id = restaurant["id"]
+                restaurant_name = restaurant["name"]
+                slug = restaurant["slug"]
+                cfg = restaurant.get("config_json") or {}
+                bot_settings = cfg.get("bot_settings") or {}
+                greeting = bot_settings.get("greeting_message") or None
+                bot_mode = bot_settings.get("bot_mode", "simple")
+
+                robo_headers = _robo_headers()
+                if bot_mode == "interactive" and page_token and robo_headers:
+                    robo_url = os.environ.get("ROBO_API_URL", "http://localhost:8002")
+                    try:
+                        async with httpx.AsyncClient(timeout=15) as client:
+                            resp = await client.post(
+                                f"{robo_url}/robo/chat",
+                                headers=robo_headers,
+                                json={
+                                    "session_id": f"ig_{sender_id}",
+                                    "message": message_text,
+                                    "restaurant_id": restaurant["id"],
+                                    "restaurant_name": restaurant_name,
+                                    "slug": slug,
+                                    "source": "instagram",
+                                },
+                            )
+                        if resp.status_code == 200:
+                            reply = resp.json().get("response", "")
+                            if reply:
+                                from meta import send_instagram_message as ig_send
+                                await ig_send(ig_business_id=business_id, token=page_token, igsid=sender_id, message=reply)
+                        handled = True
+                        continue
+                    except Exception as e:
+                        logger.warning("Failed to forward to robo-ia: %s", type(e).__name__)
+
+                await send_instagram_menu_link(
+                    ig_business_id=business_id,
+                    token=page_token,
+                    igsid=sender_id,
+                    restaurant_name=restaurant_name,
+                    slug=slug,
+                    domain=APP_DOMAIN,
+                    greeting=greeting,
+                )
+                handled = True
+
+        if handled:
+            mark_event_processed(db, registration, restaurant_id=restaurant_id)
+        else:
+            mark_event_ignored(db, registration, restaurant_id=restaurant_id)
+        return {"status": "ok"}
+
+    except Exception as e:
+        mark_event_error(
+            db, registration, type(e).__name__, restaurant_id=restaurant_id
+        )
+        logger.error("Error processing Instagram webhook: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Internal server error") from None
 
 
 @router.get("/webhook/instagram")
@@ -1010,66 +1151,87 @@ async def ubereats_webhook(request: Request):
     try:
         body = await request.json()
     except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON body")
+        raise HTTPException(status_code=400, detail="Invalid JSON body") from None
 
     db = get_admin_db()
     event_id = extract_event_id("ubereats", body)
-    if dedupe(db, "ubereats", payload, event_id):
+    registration = register_event(
+        db,
+        provider="ubereats",
+        event_type=extract_event_type("ubereats", body),
+        external_id=event_id,
+        payload=body,
+    )
+    if registration.duplicate:
         return {"status": "duplicate"}
 
-    event = body.get("event") or body.get("event_type") or ""
-    logger.info("UberEats webhook received: event=%s store_id=%s", event, body.get("store_id"))
+    restaurant_id = None
+    try:
+        event = body.get("event") or body.get("event_type") or ""
+        logger.info("UberEats webhook received: event=%s store_id=%s", event, body.get("store_id"))
 
-    if not event:
-        return {"status": "ignored", "reason": "no event type"}
+        if not event:
+            mark_event_ignored(db, registration)
+            return {"status": "ignored", "reason": "no event type"}
 
-    order_data = body.get("data") or {}
+        order_data = body.get("data") or {}
 
-    # Find restaurant by UberEats store_id
-    restaurants_resp = (
-        db.from_("restaurants")
-        .select("id, name, slug, config_json")
-        .is_("deleted_at", "null")
-        .execute()
-    )
+        # Find restaurant by UberEats store_id
+        restaurants_resp = (
+            db.from_("restaurants")
+            .select("id, name, slug, config_json")
+            .is_("deleted_at", "null")
+            .execute()
+        )
 
-    restaurant = None
-    for r in (restaurants_resp.data or []):
-        cfg = r.get("config_json") or {}
-        integrations = cfg.get("integrations", {}) or {}
-        if isinstance(integrations, list):
-            for i in integrations:
-                if i.get("id") == "uber_eats":
-                    fields = i.get("fields", {}) or {}
-                    if fields.get("store_id") == body.get("store_id"):
-                        restaurant = r
-                        break
-        else:
-            if integrations.get("uber_eats", {}).get("store_id") == body.get("store_id"):
-                restaurant = r
+        restaurant = None
+        for r in (restaurants_resp.data or []):
+            cfg = r.get("config_json") or {}
+            integrations = cfg.get("integrations", {}) or {}
+            if isinstance(integrations, list):
+                for i in integrations:
+                    if i.get("id") == "uber_eats":
+                        fields = i.get("fields", {}) or {}
+                        if fields.get("store_id") == body.get("store_id"):
+                            restaurant = r
+                            break
+            else:
+                if integrations.get("uber_eats", {}).get("store_id") == body.get("store_id"):
+                    restaurant = r
 
-    if not restaurant:
-        logger.warning("No restaurant found for UberEats store: %s", body.get("store_id"))
-        return {"status": "ignored", "reason": "restaurant not found"}
+        if not restaurant:
+            logger.warning("No restaurant found for UberEats store: %s", body.get("store_id"))
+            mark_event_ignored(db, registration)
+            return {"status": "ignored", "reason": "restaurant not found"}
 
-    if "created" in event.lower() or "new" in event.lower():
-        external_id = order_data.get("order_id", "") or order_data.get("id", "")
-        total = order_data.get("total", 0) or order_data.get("total_cents", 0)
-        customer_name = order_data.get("customer", {}).get("name", "") or order_data.get("customer_name", "")
+        restaurant_id = restaurant["id"]
 
-        db.from_("orders").insert({
-            "restaurant_id": restaurant["id"],
-            "order_source": "uber_eats",
-            "status": "pending",
-            "customer_name": customer_name,
-            "total_cents": total if isinstance(total, int) else int(total * 100),
-            "external_id": external_id,
-            "notes": f"UberEats order {external_id}",
-        }).execute()
+        if "created" in event.lower() or "new" in event.lower():
+            external_id = order_data.get("order_id", "") or order_data.get("id", "")
+            total = order_data.get("total", 0) or order_data.get("total_cents", 0)
+            customer_name = order_data.get("customer", {}).get("name", "") or order_data.get("customer_name", "")
 
-        logger.info("UberEats order created for restaurant %s: %s", restaurant["id"], external_id)
+            db.from_("orders").insert({
+                "restaurant_id": restaurant["id"],
+                "order_source": "uber_eats",
+                "status": "pending",
+                "customer_name": customer_name,
+                "total_cents": total if isinstance(total, int) else int(total * 100),
+                "external_id": external_id,
+                "notes": f"UberEats order {external_id}",
+            }).execute()
 
-    return {"status": "ok"}
+            logger.info("UberEats order created for restaurant %s: %s", restaurant["id"], external_id)
+
+        mark_event_processed(db, registration, restaurant_id=restaurant_id)
+        return {"status": "ok"}
+
+    except Exception as e:
+        mark_event_error(
+            db, registration, type(e).__name__, restaurant_id=restaurant_id
+        )
+        logger.error("Error processing UberEats webhook: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Internal server error") from None
 
 
 # ==========================================
@@ -1822,6 +1984,17 @@ def _fetch_order(db, order_id: str) -> dict | None:
     return resp.data[0] if resp.data else None
 
 
+def _order_restaurant_id(db, order_id: str | None) -> str | None:
+    """Resolve restaurant_id for observability without changing payment rules."""
+    if not order_id:
+        return None
+    try:
+        order = _fetch_order(db, order_id)
+    except Exception:
+        return None
+    return order.get("restaurant_id") if order else None
+
+
 def _is_payable_order(order: dict) -> bool:
     if _order_total_cents(order) is None:
         return False
@@ -1944,37 +2117,63 @@ async def stripe_webhook(request: Request):
     if event is None:
         raise HTTPException(status_code=400, detail="Invalid signature")
 
+    try:
+        body = json.loads(payload)
+    except Exception:
+        logger.warning("Stripe webhook rejected: invalid JSON body")
+        raise HTTPException(status_code=400, detail="Invalid webhook payload") from None
+
     db = get_admin_db()
     event_id = extract_event_id("stripe", event)
-    if dedupe(db, "stripe", payload, event_id):
+    event_type = event.get("type", "")
+    registration = register_event(
+        db,
+        provider="stripe",
+        event_type=extract_event_type("stripe", event),
+        external_id=event_id,
+        payload=body,
+    )
+    if registration.duplicate:
         return {"status": "duplicate"}
 
-    event_type = event.get("type", "")
-    if event_type in ("payment_intent.succeeded", "checkout.session.completed"):
-        obj = (event.get("data") or {}).get("object") or {}
-        metadata = obj.get("metadata") or {}
-        order_id = metadata.get("order_id")
-        if event_type == "checkout.session.completed":
-            # Only a session Stripe itself reports as paid can settle.
-            if obj.get("payment_status") != "paid":
-                return {"status": "ok"}
-            amount_cents = obj.get("amount_total")
-        else:
-            amount_cents = obj.get("amount_received", obj.get("amount"))
-        if order_id:
-            outcome = _mark_order_paid_if_matches(
-                db, order_id, amount_cents, obj.get("currency")
-            )
-            if outcome == "paid":
-                logger.info("Payment succeeded for order %s", order_id)
-            elif outcome != "already_paid":
-                # Valid signed event, wrong amount/currency/order: ack it
-                # so Stripe does not retry forever, but never mark paid.
-                logger.warning(
-                    "Stripe payment not applied for order %s: %s", order_id, outcome
+    restaurant_id = None
+    try:
+        if event_type in ("payment_intent.succeeded", "checkout.session.completed"):
+            obj = (event.get("data") or {}).get("object") or {}
+            metadata = obj.get("metadata") or {}
+            order_id = metadata.get("order_id")
+            if event_type == "checkout.session.completed":
+                # Only a session Stripe itself reports as paid can settle.
+                if obj.get("payment_status") == "paid":
+                    amount_cents = obj.get("amount_total")
+                else:
+                    order_id = None
+                    amount_cents = None
+            else:
+                amount_cents = obj.get("amount_received", obj.get("amount"))
+            if order_id:
+                restaurant_id = _order_restaurant_id(db, order_id)
+                outcome = _mark_order_paid_if_matches(
+                    db, order_id, amount_cents, obj.get("currency")
                 )
+                if outcome == "paid":
+                    logger.info("Payment succeeded for order %s", order_id)
+                elif outcome != "already_paid":
+                    # Valid signed event, wrong amount/currency/order: ack it
+                    # so Stripe does not retry forever, but never mark paid.
+                    logger.warning(
+                        "Stripe payment not applied for order %s: %s", order_id, outcome
+                    )
 
-    return {"status": "ok"}
+        mark_event_processed(db, registration, restaurant_id=restaurant_id)
+        return {"status": "ok"}
+
+    except Exception as e:
+        mark_event_error(
+            db, registration, type(e).__name__, restaurant_id=restaurant_id
+        )
+        logger.error("Error processing Stripe webhook: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Internal server error") from None
 
 
 @router.post("/webhook/mercadopago")
@@ -1992,56 +2191,74 @@ async def mercadopago_webhook(request: Request):
     try:
         body = await request.json()
     except Exception:
-        raise HTTPException(status_code=400, detail="Invalid JSON")
+        raise HTTPException(status_code=400, detail="Invalid JSON body") from None
 
     db = get_admin_db()
-    event_id = extract_event_id("mercadopago", body)
-    if dedupe(db, "mercadopago", payload, event_id):
+    event_id = extract_event_id("mercado_pago", body)
+    registration = register_event(
+        db,
+        provider="mercado_pago",
+        event_type=extract_event_type("mercado_pago", body),
+        external_id=event_id,
+        payload=body,
+    )
+    if registration.duplicate:
         return {"status": "duplicate"}
 
-    # Mercado Pago sends topic=payment with resource=payment_id
-    topic = body.get("topic") or body.get("type", "")
-    if topic in ("payment", "merchant_order"):
-        resource_id = body.get("resource") or (body.get("data") or {}).get("id", "")
-        if resource_id:
-            headers = {
-                "Authorization": f"Bearer {os.environ.get('MERCADO_PAGO_ACCESS_TOKEN', '')}",
-            }
-            async with httpx.AsyncClient() as client:
-                resp = await client.get(
-                    f"https://api.mercadopago.com/v1/payments/{resource_id}", headers=headers
-                )
-                if resp.status_code == 200:
-                    payment = resp.json()
-                    if payment.get("status") == "approved":
-                        order_id = payment.get("external_reference", "")
-                        amount = _decimal_money(payment.get("transaction_amount"))
-                        amount_cents = (
-                            int(
-                                (amount * Decimal("100")).quantize(
-                                    Decimal("1"), rounding=ROUND_HALF_UP
+    restaurant_id = None
+    try:
+        # Mercado Pago sends topic=payment with resource=payment_id
+        topic = body.get("topic") or body.get("type", "")
+        if topic in ("payment", "merchant_order"):
+            resource_id = body.get("resource") or (body.get("data") or {}).get("id", "")
+            if resource_id:
+                headers = {
+                    "Authorization": f"Bearer {os.environ.get('MERCADO_PAGO_ACCESS_TOKEN', '')}",
+                }
+                async with httpx.AsyncClient() as client:
+                    resp = await client.get(
+                        f"https://api.mercadopago.com/v1/payments/{resource_id}", headers=headers
+                    )
+                    if resp.status_code == 200:
+                        payment = resp.json()
+                        if payment.get("status") == "approved":
+                            order_id = payment.get("external_reference", "")
+                            amount = _decimal_money(payment.get("transaction_amount"))
+                            amount_cents = (
+                                int(
+                                    (amount * Decimal("100")).quantize(
+                                        Decimal("1"), rounding=ROUND_HALF_UP
+                                    )
                                 )
+                                if amount is not None
+                                else None
                             )
-                            if amount is not None
-                            else None
-                        )
-                        if order_id:
-                            outcome = _mark_order_paid_if_matches(
-                                db,
-                                order_id,
-                                amount_cents,
-                                payment.get("currency_id"),
-                            )
-                            if outcome == "paid":
-                                logger.info(
-                                    "Mercado Pago payment approved for order %s",
+                            if order_id:
+                                restaurant_id = _order_restaurant_id(db, order_id)
+                                outcome = _mark_order_paid_if_matches(
+                                    db,
                                     order_id,
+                                    amount_cents,
+                                    payment.get("currency_id"),
                                 )
-                            elif outcome != "already_paid":
-                                logger.warning(
-                                    "Mercado Pago payment not applied for order %s: %s",
-                                    order_id,
-                                    outcome,
-                                )
+                                if outcome == "paid":
+                                    logger.info(
+                                        "Mercado Pago payment approved for order %s",
+                                        order_id,
+                                    )
+                                elif outcome != "already_paid":
+                                    logger.warning(
+                                        "Mercado Pago payment not applied for order %s: %s",
+                                        order_id,
+                                        outcome,
+                                    )
 
-    return {"status": "ok"}
+        mark_event_processed(db, registration, restaurant_id=restaurant_id)
+        return {"status": "ok"}
+
+    except Exception as e:
+        mark_event_error(
+            db, registration, type(e).__name__, restaurant_id=restaurant_id
+        )
+        logger.error("Error processing Mercado Pago webhook: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Internal server error") from None

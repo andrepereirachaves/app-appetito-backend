@@ -116,6 +116,7 @@ cp .env.example .env
 | `UBEREATS_WEBHOOK_SECRET`     | ✅ (webhook) | Segredo do webhook Uber Eats; sem ele o webhook rejeita                  |
 | `ROBO_API_URL`                | ❌           | URL interna do robô de atendimento (padrão: `http://localhost:8002`)     |
 | `ROBO_API_KEY`                | ❌           | Chave interna compartilhada com o robô (`X-Internal-Api-Key`)            |
+| `INTEGRATIONS_HEALTH_API_KEY` | ❌           | Chave interna opcional de `GET /internal/integrations/health` (`X-Internal-Api-Key`); sem ela o endpoint só aceita JWT de admin do restaurante |
 | `ABANDONED_CART_API_KEY`      | ❌           | Chave interna do endpoint de carrinho abandonado; sem ela falha fechado (503) |
 | `ABANDONED_CART_RATE_LIMIT_*` | ❌           | Limites do lembrete de carrinho abandonado (janela, por telefone, por restaurante) |
 | `ORDER_TRACKING_SECRET`       | ✅ (tracking) | Segredo HMAC do token de acompanhamento do pedido; sem ele o token é nulo e a leitura falha fechado (503) |
@@ -198,6 +199,29 @@ GET /health
   "service": "cardapiodigital"
 }
 ```
+
+---
+
+### Saúde das Integrações (interno)
+
+```http
+GET /internal/integrations/health
+```
+
+Protegido por autenticação de admin do restaurante (`Authorization: Bearer <jwt>`,
+com membership em `users.restaurant_id` e `role = admin`) ou pela chave interna
+`X-Internal-Api-Key` igual a `INTEGRATIONS_HEALTH_API_KEY`. Sem autenticação
+retorna `401`; autenticado sem papel admin retorna `403`.
+
+Retorna, por provedor (`pix`, `mercado_pago`, `stripe`, `fiscal`, `ifood`,
+`whatsapp`, `meta`, `telegram`, `ubereats`), o último evento recebido, o último
+erro e a contagem por status (`recebido`, `processado`, `erro`, `ignorado`) nas
+últimas 24h. O payload bruto dos eventos nunca é exposto. Com JWT de admin, o
+resumo é filtrado pelo restaurante do admin; com a chave interna, é global.
+Eventos externos são registrados pelo núcleo em `public.external_events`
+(migration `20261216120000_create_external_events.sql`, aplicada só após
+aprovação). Se a tabela ainda não existir, o webhook continua processando e
+registra o aviso em log estruturado.
 
 ---
 
@@ -436,6 +460,8 @@ Em caso de dúvidas, fale diretamente com o restaurante.
 CardapioDigital/
 ├── main.py            # Entrypoint FastAPI — configura app, CORS e inclui o router
 ├── router.py          # Todos os endpoints REST (webhook WhatsApp, pagamentos)
+├── external_events.py # Registro único/idempotência de eventos externos (external_events)
+├── logging_config.py  # Logs estruturados em JSON (sem payload/segredos)
 ├── payments.py        # Integração com Stripe e Mercado Pago
 ├── whatsapp.py        # Envio de mensagens via Z-API
 ├── database.py        # Cliente Supabase (Service Role para acesso admin)
