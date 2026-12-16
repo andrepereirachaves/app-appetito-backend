@@ -32,6 +32,16 @@ from whatsapp import send_menu_link as send_wa_menu_link
 from whatsapp import send_text
 
 logger = logging.getLogger(__name__)
+
+
+def _robo_headers() -> dict | None:
+    """Header da chave interna do robo; None quando nao configurada,
+    e ai o webhook cai no fluxo de link sem chamar o robo."""
+    key = os.environ.get("ROBO_API_KEY", "")
+    if not key:
+        return None
+    return {"X-Internal-Api-Key": key}
+
 router = APIRouter()
 
 APP_DOMAIN = os.environ.get("APP_DOMAIN", "http://localhost:3000")
@@ -554,12 +564,14 @@ async def whatsapp_webhook(request: Request):
         greeting = bot_settings.get("greeting_message") or None
         bot_mode = bot_settings.get("bot_mode", "simple")
 
-        if bot_mode == "interactive":
+        robo_headers = _robo_headers()
+        if bot_mode == "interactive" and robo_headers:
             robo_url = os.environ.get("ROBO_API_URL", "http://localhost:8002")
             try:
                 async with httpx.AsyncClient(timeout=15) as client:
                     resp = await client.post(
                         f"{robo_url}/robo/chat",
+                        headers=robo_headers,
                         json={
                             "session_id": f"wa_{sender_phone}",
                             "message": message_text,
@@ -686,12 +698,14 @@ async def telegram_webhook(request: Request):
         else:
             bot_token = integrations.get("telegram_bot_token") or (integrations.get("fields") or {}).get("bot_token", "")
 
-        if bot_mode == "interactive" and bot_token:
+        robo_headers = _robo_headers()
+        if bot_mode == "interactive" and bot_token and robo_headers:
             robo_url = os.environ.get("ROBO_API_URL", "http://localhost:8002")
             try:
                 async with httpx.AsyncClient(timeout=15) as client:
                     resp = await client.post(
                         f"{robo_url}/robo/chat",
+                        headers=robo_headers,
                         json={
                             "session_id": f"tg_{chat_id}",
                             "message": message_text,
@@ -799,12 +813,14 @@ async def facebook_webhook(request: Request):
             greeting = bot_settings.get("greeting_message") or None
             bot_mode = bot_settings.get("bot_mode", "simple")
 
-            if bot_mode == "interactive" and page_token:
+            robo_headers = _robo_headers()
+            if bot_mode == "interactive" and page_token and robo_headers:
                 robo_url = os.environ.get("ROBO_API_URL", "http://localhost:8002")
                 try:
                     async with httpx.AsyncClient(timeout=15) as client:
                         resp = await client.post(
                             f"{robo_url}/robo/chat",
+                            headers=robo_headers,
                             json={
                                 "session_id": f"fb_{sender_id}",
                                 "message": message_text,
@@ -923,12 +939,14 @@ async def instagram_webhook(request: Request):
             greeting = bot_settings.get("greeting_message") or None
             bot_mode = bot_settings.get("bot_mode", "simple")
 
-            if bot_mode == "interactive" and page_token:
+            robo_headers = _robo_headers()
+            if bot_mode == "interactive" and page_token and robo_headers:
                 robo_url = os.environ.get("ROBO_API_URL", "http://localhost:8002")
                 try:
                     async with httpx.AsyncClient(timeout=15) as client:
                         resp = await client.post(
                             f"{robo_url}/robo/chat",
+                            headers=robo_headers,
                             json={
                                 "session_id": f"ig_{sender_id}",
                                 "message": message_text,
