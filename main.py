@@ -9,6 +9,7 @@ from auth_router import auth_router
 from logging_config import configure_logging
 from router import router
 from ifood_integration import start_polling_worker
+from stripe_subscriptions import start_suspension_worker
 from security import (
     BodySizeLimitMiddleware,
     RateLimitMiddleware,
@@ -60,9 +61,10 @@ app.include_router(auth_router)
 
 
 @app.on_event("startup")
-async def start_ifood_polling():
-    # Disabled unless explicitly enabled. Poll failures are isolated in its worker.
+async def start_background_workers():
+    # Both workers isolate their failures from request handling.
     start_polling_worker()
+    start_suspension_worker()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8003"))
