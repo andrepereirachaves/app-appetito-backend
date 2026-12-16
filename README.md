@@ -102,8 +102,27 @@ cp .env.example .env
 | `MERCADO_PAGO_ACCESS_TOKEN`   | ⚠️          | Access token do Mercado Pago (obrigatório se usar MP)                    |
 | `MERCADO_PAGO_WEBHOOK_SECRET` | ⚠️          | Secret para verificar webhooks do Mercado Pago                           |
 | `PORT`                        | ❌           | Porta do servidor (padrão: `8003`)                                       |
+| `APP_ENV`                     | ❌           | `development` (padrão) ou `production`. Em `production`, origem `*` no CORS é ignorada |
+| `LOG_LEVEL`                   | ❌           | Nível dos logs estruturados em JSON no stdout (`DEBUG`, `INFO` padrão, `WARNING`, `ERROR`, `CRITICAL`) |
 | `APP_DOMAIN`                  | ❌           | Domínio público do frontend (padrão: `http://localhost:3000`)            |
-| `ALLOWED_ORIGINS`             | ❌           | Origens permitidas no CORS, separadas por vírgula                        |
+| `ALLOWED_ORIGINS`             | ❌           | Origens permitidas no CORS, separadas por vírgula; em produção use a lista explícita de domínios (sem `*`) |
+| `SUPABASE_ANON_KEY`           | ✅ (auth)    | Chave publishable usada só pelo núcleo para mediar o Supabase Auth; sem ela `/auth/*` falha fechado (503) |
+| `PASSWORD_RESET_REDIRECT_URL` | ❌           | URL do painel que recebe o link de recuperação de senha                  |
+| `WHATSAPP_WEBHOOK_SECRET`     | ✅ (webhook) | Segredo do webhook de WhatsApp; sem ele o webhook rejeita (401)          |
+| `META_WEBHOOK_SECRET`         | ✅ (webhook) | Segredo `X-Hub-Signature-256` da Meta; sem ele o webhook rejeita         |
+| `META_VERIFY_TOKEN`           | ✅ (webhook) | Token do handshake GET da Meta                                           |
+| `TELEGRAM_WEBHOOK_SECRET`     | ✅ (webhook) | Segredo `X-Telegram-Bot-Api-Secret-Token`; sem ele o webhook rejeita      |
+| `TELEGRAM_BOT_TOKEN`          | ❌           | Token do bot do Telegram                                                 |
+| `UBEREATS_WEBHOOK_SECRET`     | ✅ (webhook) | Segredo do webhook Uber Eats; sem ele o webhook rejeita                  |
+| `ROBO_API_URL`                | ❌           | URL interna do robô de atendimento (padrão: `http://localhost:8002`)     |
+| `ROBO_API_KEY`                | ❌           | Chave interna compartilhada com o robô (`X-Internal-Api-Key`)            |
+| `ABANDONED_CART_API_KEY`      | ❌           | Chave interna do endpoint de carrinho abandonado; sem ela falha fechado (503) |
+| `ABANDONED_CART_RATE_LIMIT_*` | ❌           | Limites do lembrete de carrinho abandonado (janela, por telefone, por restaurante) |
+| `ORDER_TRACKING_SECRET`       | ✅ (tracking) | Segredo HMAC do token de acompanhamento do pedido; sem ele o token é nulo e a leitura falha fechado (503) |
+| `ORDER_TRACKING_TOKEN_TTL_SECONDS` | ❌      | Validade do token de acompanhamento em segundos (padrão: 604800)         |
+| `MAX_BODY_SIZE_BYTES`         | ❌           | Tamanho máximo do corpo da requisição (padrão: 1048576)                  |
+| `RATE_LIMIT_REQUESTS`         | ❌           | Requisições permitidas por IP na janela do rate limit (padrão: 600)      |
+| `RATE_LIMIT_WINDOW_SECONDS`   | ❌           | Janela do rate limit em segundos (padrão: 60)                            |
 
 > ⚠️ Pelo menos um provedor de pagamento deve estar configurado.
 
@@ -152,6 +171,15 @@ docker compose logs -f
 # Parar
 docker compose down
 ```
+
+### Produção (Docker)
+
+- O `Dockerfile` roda como usuário não-root (`app`), sem `--reload` e com `HEALTHCHECK` em `GET /health`.
+- `docker compose up -d --build` usa o `CMD` da imagem (sem modo dev e sem volume com hot reload).
+- `GET /health` é público, não exige autenticação e responde apenas `{"status":"ok","service":"cardapiodigital"}`.
+- Defina `APP_ENV=production`, `ALLOWED_ORIGINS` com os domínios reais (sem `*`) e `LOG_LEVEL` conforme o ambiente.
+- Os logs são JSON estruturado no stdout (`ts`, `level`, `logger`, `message`, `exception`), sem payloads nem segredos.
+- Segredos entram somente por variáveis de ambiente (ou cofre do provedor); nunca no repositório.
 
 ---
 

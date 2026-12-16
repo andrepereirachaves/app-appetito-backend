@@ -587,7 +587,7 @@ async def whatsapp_webhook(request: Request):
                         await send_text(phone=sender_phone, message=reply)
                     return {"status": "replied", "to": sender_phone}
             except Exception as e:
-                logger.warning("Failed to forward to robo-ia: %s", e)
+                logger.warning("Failed to forward to robo-ia: %s", type(e).__name__)
 
         await send_wa_menu_link(
             phone=sender_phone,
@@ -601,8 +601,8 @@ async def whatsapp_webhook(request: Request):
         return {"status": "sent", "to": sender_phone, "restaurant": restaurant_name}
 
     except Exception as e:
-        logger.error("Error processing webhook: %s", e)
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Error processing webhook: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 def _get_recipient_phone(body: dict) -> str | None:
@@ -722,7 +722,7 @@ async def telegram_webhook(request: Request):
                         await tg_send(bot_token=bot_token, chat_id=chat_id, text=reply)
                     return {"status": "replied", "to": chat_id}
             except Exception as e:
-                logger.warning("Failed to forward to robo-ia: %s", e)
+                logger.warning("Failed to forward to robo-ia: %s", type(e).__name__)
 
         await send_tg_menu_link(
             bot_token=bot_token or os.environ.get("TELEGRAM_BOT_TOKEN", ""),
@@ -736,8 +736,8 @@ async def telegram_webhook(request: Request):
         return {"status": "sent", "to": chat_id, "restaurant": restaurant_name}
 
     except Exception as e:
-        logger.error("Error processing Telegram webhook: %s", e)
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error("Error processing Telegram webhook: %s", type(e).__name__)
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 # ==========================================
@@ -837,7 +837,7 @@ async def facebook_webhook(request: Request):
                             await fb_send(page_id=page_id, token=page_token, psid=sender_id, message=reply)
                     continue
                 except Exception as e:
-                    logger.warning("Failed to forward to robo-ia: %s", e)
+                    logger.warning("Failed to forward to robo-ia: %s", type(e).__name__)
 
             await send_facebook_menu_link(
                 page_id=page_id,
@@ -963,7 +963,7 @@ async def instagram_webhook(request: Request):
                             await ig_send(ig_business_id=business_id, token=page_token, igsid=sender_id, message=reply)
                     continue
                 except Exception as e:
-                    logger.warning("Failed to forward to robo-ia: %s", e)
+                    logger.warning("Failed to forward to robo-ia: %s", type(e).__name__)
 
             await send_instagram_menu_link(
                 ig_business_id=business_id,
