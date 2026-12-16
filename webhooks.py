@@ -108,11 +108,11 @@ def verify_mercadopago_signature(payload: bytes, x_signature: str, x_request_id:
 
 
 # ---------------------------------------------------------------------------
-# Idempotency (webhook_events table)
+# Idempotency wrapper (external_events table — see external_events.py)
 # ---------------------------------------------------------------------------
 
 
-def _fallback_event_id(payload: bytes) -> str:
+def _fallback_external_id(payload: bytes) -> str:
     return _hash_sha256(payload)
 
 
@@ -120,13 +120,28 @@ def extract_event_id(provider: str, body: Any) -> str:
     """Return a stable external event id for the provider, or '' if unknown."""
     if not isinstance(body, dict):
         return ""
+    provider = (provider or "").strip().lower()
     if provider == "stripe":
         return str(body.get("id") or "")
-    if provider == "mercadopago":
+    if provider in ("mercadopago", "mercado_pago"):
         data = body.get("data")
         if isinstance(data, dict):
             return str(data.get("id") or "")
         return ""
+    if provider == "pix":
+        data = body.get("data")
+        if isinstance(data, dict) and data.get("id"):
+            return str(data["id"])
+        return str(body.get("pix_id") or body.get("id") or "")
+    if provider == "fiscal":
+        return str(body.get("id") or body.get("event_id") or "")
+    if provider == "ifood":
+        return str(
+            body.get("id")
+            or body.get("eventId")
+            or body.get("orderId")
+            or ""
+        )
     if provider == "telegram":
         return str(body.get("update_id") or "")
     if provider == "whatsapp":
@@ -140,7 +155,7 @@ def extract_event_id(provider: str, body: Any) -> str:
             if isinstance(key, dict) and key.get("id"):
                 return str(key["id"])
         return ""
-    if provider in ("facebook", "instagram"):
+    if provider in ("meta", "facebook", "instagram"):
         entries = body.get("entry") or []
         for entry in entries:
             if not isinstance(entry, dict):
@@ -154,44 +169,58 @@ def extract_event_id(provider: str, body: Any) -> str:
     return ""
 
 
-def is_duplicate_event(db, provider: str, event_id: str) -> bool:
-    """Return True when this provider/event_id was already processed."""
-    if not event_id:
-        return False
-    try:
-        resp = (
-            db.from_("webhook_events")
-            .select("id")
-            .eq("provider", provider)
-            .eq("external_event_id", event_id)
-            .limit(1)
-            .execute()
+def extract_event_type(provider: str, body: Any) -> str:
+    """Return the provider's event type/name for observability (not business logic)."""
+    if not isinstance(body, dict):
+        return ""
+    provider = (provider or "").strip().lower()
+    if provider == "stripe":
+        return str(body.get("type") or "")
+    if provider in ("mercadopago", "mercado_pago"):
+        return str(body.get("action") or body.get("topic") or body.get("type") or "")
+    if provider == "pix":
+        return str(body.get("action") or body.get("event") or body.get("type") or "")
+    if provider == "fiscal":
+        return str(body.get("event") or body.get("type") or "")
+    if provider == "ifood":
+        return str(
+            body.get("eventType")
+            or body.get("type")
+            or body.get("event")
+            or ""
         )
-        return bool(resp.data)
-    except Exception:
-        logger.exception("webhook_events lookup failed for %s", provider)
-        return False
-
-
-def record_event(db, provider: str, event_id: str, payload: bytes) -> None:
-    """Persist a processed webhook event (payload hash only — never the body)."""
-    if not event_id:
-        event_id = _fallback_event_id(payload)
-    try:
-        db.from_("webhook_events").insert(
-            {
-                "provider": provider,
-                "external_event_id": event_id,
-                "payload_hash": _hash_sha256(payload),
-            }
-        ).execute()
-    except Exception:
-        logger.exception("webhook_events insert failed for %s", provider)
+    if provider == "telegram":
+        for key in body:
+            if key != "update_id":
+                return str(key)
+        return ""
+    if provider == "whatsapp":
+        return str(body.get("type") or body.get("event") or "message")
+    if provider in ("meta", "facebook", "instagram"):
+        return str(body.get("object") or "")
+    if provider == "ubereats":
+        return str(body.get("event") or body.get("event_type") or "")
+    return str(body.get("type") or body.get("event") or "")
 
 
 def dedupe(db, provider: str, payload: bytes, event_id: str) -> bool:
-    """Check + record an event.  Returns True when it is a duplicate."""
-    if is_duplicate_event(db, provider, event_id):
-        return True
-    record_event(db, provider, event_id, payload)
-    return False
+    """Compatibility wrapper over the single external_events layer.
+
+    New webhook code calls ``external_events.register_event`` directly; this
+    wrapper no longer reads the legacy ``webhook_events`` table.
+    """
+    from external_events import register_event
+
+    body: Any
+    try:
+        body = json.loads(payload) if isinstance(payload, (bytes, bytearray)) else payload
+    except (TypeError, ValueError):
+        body = {}
+    registration = register_event(
+        db,
+        provider=provider,
+        event_type=extract_event_type(provider, body),
+        external_id=event_id,
+        payload=body,
+    )
+    return registration.duplicate
