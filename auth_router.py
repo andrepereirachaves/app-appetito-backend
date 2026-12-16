@@ -9,6 +9,7 @@ internal detail, no tokens in logs.
 """
 
 import logging
+import os
 import re
 import unicodedata
 
@@ -25,11 +26,10 @@ auth_router = APIRouter(prefix="/auth", tags=["auth"])
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
-class Credentials(BaseModel):
+class EmailPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     email: str = Field(max_length=254)
-    password: str = Field(min_length=8, max_length=72)
 
     @field_validator("email")
     @classmethod
@@ -38,6 +38,16 @@ class Credentials(BaseModel):
         if not EMAIL_RE.match(value):
             raise ValueError("invalid email")
         return value
+
+
+class Credentials(EmailPayload):
+    password: str = Field(min_length=8, max_length=72)
+
+
+class ResetPasswordPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    password: str = Field(min_length=8, max_length=72)
 
 
 def _auth_client_or_503():
@@ -210,6 +220,89 @@ async def logout(authorization: str | None = Header(default=None)):
 @auth_router.get("/me")
 async def me(identity: dict = Depends(require_user)):
     return {"user": identity}
+
+
+@auth_router.post("/forgot-password", status_code=202)
+async def forgot_password(payload: EmailPayload):
+    """Ask Supabase Auth to e-mail a recovery link.
+
+    Always answers the same generic body, whether or not the e-mail has
+    an account, so the endpoint cannot enumerate users. The redirect
+    target comes from PASSWORD_RESET_REDIRECT_URL when configured; it
+    must also be allowlisted in the Supabase Auth settings.
+    """
+    client = _auth_client_or_503()
+    redirect_url = (os.getenv("PASSWORD_RESET_REDIRECT_URL") or "").strip()
+    try:
+        if redirect_url:
+            client.auth.reset_password_email(
+                payload.email, {"redirect_to": redirect_url}
+            )
+        else:
+            client.auth.reset_password_email(payload.email)
+    except Exception as exc:
+        logger.info(
+            "forgot-password returned generic response (%s)", type(exc).__name__
+        )
+    return {"status": "reset_requested"}
+
+
+@auth_router.post("/reset-password")
+async def reset_password(
+    payload: ResetPasswordPayload,
+    authorization: str | None = Header(default=None),
+):
+    """Set a new password using the recovery session token from the e-mail link.
+
+    The token is validated with Supabase Auth, the password is changed
+    through the admin client, and every session of the user is signed
+    out so the old password cannot keep a live session.
+    """
+    token = _bearer_token(authorization)
+    client = _auth_client_or_503()
+    try:
+        response = client.auth.get_user(token)
+        user = getattr(response, "user", None)
+    except Exception:
+        user = None
+    if user is None or not getattr(user, "id", None):
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "unauthorized", "message": "Unauthorized"},
+        )
+
+    admin = get_admin_db()
+    try:
+        admin.auth.admin.update_user_by_id(
+            str(user.id), {"password": payload.password}
+        )
+    except Exception as exc:
+        if _error_code(exc) == "weak_password":
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "weak_password", "message": "Password too weak"},
+            )
+        logger.exception("password reset update failed")
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "password_reset_unavailable",
+                "message": "Password reset unavailable",
+            },
+        )
+
+    try:
+        admin.auth.admin.sign_out(token, "global")
+    except Exception:
+        logger.exception("password reset session invalidation failed")
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "password_reset_unavailable",
+                "message": "Password reset unavailable",
+            },
+        )
+    return {"status": "password_updated"}
 
 
 class OnboardingPayload(BaseModel):

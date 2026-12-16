@@ -91,8 +91,13 @@ class FakeAdminDb:
         }
         self.fail_users_insert = fail_users_insert
         self.signed_out = []
+        self.signed_out_scopes = []
+        self.updated_users = []
         self.auth = SimpleNamespace(
-            admin=SimpleNamespace(sign_out=self._sign_out)
+            admin=SimpleNamespace(
+                sign_out=self._sign_out,
+                update_user_by_id=self._update_user_by_id,
+            )
         )
 
     @property
@@ -103,10 +108,15 @@ class FakeAdminDb:
     def restaurants(self):
         return self.tables["restaurants"]
 
-    def _sign_out(self, token):
+    def _sign_out(self, token, scope="global"):
         if token != "access-token":
             raise FakeAuthError("invalid token")
         self.signed_out.append(token)
+        self.signed_out_scopes.append(scope)
+
+    def _update_user_by_id(self, user_id, attributes):
+        self.updated_users.append((user_id, attributes))
+        return SimpleNamespace(user=SimpleNamespace(id=user_id))
 
     def from_(self, table):
         return FakeQuery(self, table)
@@ -115,10 +125,12 @@ class FakeAdminDb:
 class FakeAuthClient:
     def __init__(self, behavior="ok"):
         self.behavior = behavior
+        self.reset_calls = []
         self.auth = SimpleNamespace(
             sign_up=self._sign_up,
             sign_in_with_password=self._sign_in,
             get_user=self._get_user,
+            reset_password_email=self._reset_password_email,
         )
 
     def _sign_up(self, credentials):
@@ -154,6 +166,12 @@ class FakeAuthClient:
             user=SimpleNamespace(id=USER_ID, email="dono@teste.local")
         )
 
+    def _reset_password_email(self, email, options=None):
+        self.reset_calls.append((email, options))
+        if self.behavior == "reset_unknown":
+            raise FakeAuthError("User not found", code="user_not_found")
+        return SimpleNamespace()
+
 
 def member_row():
     return {
@@ -183,6 +201,7 @@ def auth_mocks():
         )
         auth_client = FakeAuthClient(behavior=behavior) if configured else None
         state["admin"] = admin
+        state["auth_client"] = auth_client
         patches = [
             patch("auth_router.get_auth_client", return_value=auth_client),
             patch("auth_router.get_admin_db", return_value=admin),
@@ -409,3 +428,99 @@ def test_onboarding_invalid_body_422(client, auth_mocks):
         headers=AUTH_HEADER,
     )
     assert res.status_code == 422
+
+
+def test_forgot_password_generic_for_existing_email(client, auth_mocks, monkeypatch):
+    monkeypatch.delenv("PASSWORD_RESET_REDIRECT_URL", raising=False)
+    state = auth_mocks()
+    res = client.post(
+        "/auth/forgot-password", json={"email": " Dono@Teste.local "}
+    )
+    assert res.status_code == 202
+    assert res.json() == {"status": "reset_requested"}
+    assert state["auth_client"].reset_calls == [("dono@teste.local", None)]
+
+
+def test_forgot_password_does_not_enumerate_unknown_email(
+    client, auth_mocks, monkeypatch
+):
+    monkeypatch.delenv("PASSWORD_RESET_REDIRECT_URL", raising=False)
+    auth_mocks(behavior="reset_unknown")
+    res = client.post(
+        "/auth/forgot-password", json={"email": "ninguem@teste.local"}
+    )
+    assert res.status_code == 202
+    assert res.json() == {"status": "reset_requested"}
+
+
+def test_forgot_password_uses_configured_redirect(client, auth_mocks, monkeypatch):
+    monkeypatch.setenv(
+        "PASSWORD_RESET_REDIRECT_URL", "https://app.exemplo.local/admin/reset-password"
+    )
+    state = auth_mocks()
+    res = client.post(
+        "/auth/forgot-password", json={"email": "dono@teste.local"}
+    )
+    assert res.status_code == 202
+    assert state["auth_client"].reset_calls == [
+        (
+            "dono@teste.local",
+            {"redirect_to": "https://app.exemplo.local/admin/reset-password"},
+        )
+    ]
+
+
+def test_forgot_password_not_configured_503(client, auth_mocks):
+    auth_mocks(configured=False)
+    res = client.post(
+        "/auth/forgot-password", json={"email": "dono@teste.local"}
+    )
+    assert res.status_code == 503
+    assert res.json()["detail"]["code"] == "auth_not_configured"
+
+
+def test_reset_password_updates_and_signs_out_everywhere(client, auth_mocks):
+    state = auth_mocks(users=[member_row()])
+    res = client.post(
+        "/auth/reset-password",
+        json={"password": "nova-senha-forte-1"},
+        headers=AUTH_HEADER,
+    )
+    assert res.status_code == 200
+    assert res.json() == {"status": "password_updated"}
+    assert state["admin"].updated_users == [
+        (USER_ID, {"password": "nova-senha-forte-1"})
+    ]
+    assert state["admin"].signed_out == ["access-token"]
+    assert state["admin"].signed_out_scopes == ["global"]
+
+
+def test_reset_password_without_token_401(client, auth_mocks):
+    state = auth_mocks()
+    res = client.post(
+        "/auth/reset-password", json={"password": "nova-senha-forte-1"}
+    )
+    assert res.status_code == 401
+    assert state["admin"].updated_users == []
+
+
+def test_reset_password_invalid_token_401(client, auth_mocks):
+    state = auth_mocks()
+    res = client.post(
+        "/auth/reset-password",
+        json={"password": "nova-senha-forte-1"},
+        headers={"Authorization": "Bearer token-invalido"},
+    )
+    assert res.status_code == 401
+    assert state["admin"].updated_users == []
+
+
+def test_reset_password_short_password_422(client, auth_mocks):
+    state = auth_mocks()
+    res = client.post(
+        "/auth/reset-password",
+        json={"password": "curta"},
+        headers=AUTH_HEADER,
+    )
+    assert res.status_code == 422
+    assert state["admin"].updated_users == []
