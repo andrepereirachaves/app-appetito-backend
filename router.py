@@ -9,7 +9,7 @@ import time
 from collections import defaultdict, deque
 from threading import Lock
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Literal
 
 import httpx
@@ -34,7 +34,19 @@ from ifood_integration import (
     verify_signature as verify_ifood_signature,
 )
 from meta import send_facebook_menu_link, send_instagram_menu_link
+from order_payments import (
+    decimal_money as _decimal_money,
+    fetch_order as _fetch_order,
+    is_payable_order as _is_payable_order,
+    mark_order_paid_if_matches as _mark_order_paid_if_matches,
+    order_restaurant_id as _order_restaurant_id,
+    order_total_cents as _order_total_cents,
+)
+import payment_provider
+from payment_provider import PaymentProviderError, PaymentProviderInvalidPayload
 from payments import create_mercadopago_payment, create_stripe_checkout_session
+import pix_payments
+from pix_payments import PixPaymentError
 from telegram_bot import send_menu_link as send_tg_menu_link
 from webhooks import (
     dedupe,  # mantido para compatibilidade com testes existentes; rotas usam register_event
@@ -290,6 +302,36 @@ class PaymentRequest(BaseModel):
     customer_name: str | None = Field(default=None, max_length=200)
 
 
+class PixChargeRequest(BaseModel):
+    """Public Pix charge request.
+
+    ``extra='forbid'`` rejects any client-sent amount, discount, fee or
+    total; the charge value is always the stored order total. The optional
+    ``restaurant_id`` is only a consistency hint (never trusted to change
+    the order owner) so callers with restaurant context fail closed when
+    pointing at another restaurant's order.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    order_id: str = Field(
+        ..., min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$"
+    )
+    restaurant_id: str | None = Field(
+        default=None, min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$"
+    )
+
+
+class PixRefundRequest(BaseModel):
+    """Refund request; amount always comes from the original charge."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    charge_id: str = Field(
+        ..., min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$"
+    )
+
+
 class WebhookPayload(BaseModel):
     """Generic WhatsApp webhook payload (Z-API compatible)."""
     phone: str | None = None
@@ -365,19 +407,6 @@ class CouponValidateRequest(BaseModel):
 # ==========================================
 
 _CENT = Decimal("0.01")
-
-
-def _decimal_money(value) -> Decimal | None:
-    """Parse a catalog/config money value as Decimal reais, or None."""
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        amount = Decimal(str(value))
-    except (InvalidOperation, ValueError):
-        return None
-    if not amount.is_finite():
-        return None
-    return amount.quantize(_CENT, rounding=ROUND_HALF_UP)
 
 
 def _money_float(value: Decimal) -> float:
@@ -2171,95 +2200,9 @@ async def get_public_catalog(slug: str):
 # ==========================================
 # PAYMENT HELPERS (server-side amount)
 # ==========================================
-
-# Order states that may still receive an online payment. Orders are created
-# with status="new" and no payment_status; "pending"/"unpaid" are accepted
-# for older rows. Paid, cancelled and completed orders are never payable
-# again through this endpoint.
-_PAYABLE_PAYMENT_STATUSES = {None, "", "pending", "unpaid", "awaiting_payment"}
-_NON_PAYABLE_ORDER_STATUSES = {"cancelled", "canceled", "completed", "delivered"}
-
-
-def _order_total_cents(order: dict) -> int | None:
-    total = _decimal_money(order.get("total"))
-    if total is None or total <= 0:
-        return None
-    return int((total * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-
-
-def _fetch_order(db, order_id: str) -> dict | None:
-    if not order_id or len(str(order_id)) > 100:
-        return None
-    resp = (
-        db.from_("orders")
-        .select("id, restaurant_id, total, payment_status, status, deleted_at")
-        .eq("id", order_id)
-        .is_("deleted_at", "null")
-        .limit(1)
-        .execute()
-    )
-    return resp.data[0] if resp.data else None
-
-
-def _order_restaurant_id(db, order_id: str | None) -> str | None:
-    """Resolve restaurant_id for observability without changing payment rules."""
-    if not order_id:
-        return None
-    try:
-        order = _fetch_order(db, order_id)
-    except Exception:
-        return None
-    return order.get("restaurant_id") if order else None
-
-
-def _is_payable_order(order: dict) -> bool:
-    if _order_total_cents(order) is None:
-        return False
-    if order.get("payment_status") not in _PAYABLE_PAYMENT_STATUSES:
-        return False
-    if str(order.get("status") or "").lower() in _NON_PAYABLE_ORDER_STATUSES:
-        return False
-    return True
-
-
-def _mark_order_paid_if_matches(
-    db, order_id: str, amount_cents, currency: str | None
-) -> str:
-    """Mark an order paid only when amount and currency match the stored total.
-
-    Returns one of: paid, already_paid, mismatch, not_payable, not_found.
-    Signed webhook events that do not match are acknowledged by the caller
-    with HTTP 200 so the provider does not retry a valid event forever;
-    they never change the order.
-    """
-    order = _fetch_order(db, order_id)
-    if not order:
-        return "not_found"
-    if order.get("payment_status") == "paid":
-        return "already_paid"
-    if not _is_payable_order(order):
-        return "not_payable"
-    try:
-        received_cents = int(amount_cents)
-    except (TypeError, ValueError):
-        return "mismatch"
-    if str(currency or "").lower() != "brl":
-        return "mismatch"
-    if received_cents != _order_total_cents(order):
-        return "mismatch"
-
-    query = (
-        db.from_("orders")
-        .update({"payment_status": "paid", "status": "preparing"})
-        .eq("id", order_id)
-    )
-    # Scope the transition to the status we just read, so a concurrent
-    # cancellation/completion is not overwritten blindly.
-    if order.get("status") is not None:
-        query = query.eq("status", order["status"])
-    query.execute()
-    return "paid"
-
+# Order payment state rules (payable states, total conversion, paid
+# transition with amount/currency check) live in order_payments.py and are
+# shared by Stripe and the OC-04 Pix service.
 
 # ==========================================
 # PAYMENT ENDPOINTS
@@ -2315,6 +2258,138 @@ async def create_payment(payload: PaymentRequest):
         "amount_cents": amount_cents,
         "currency": "BRL",
     }
+
+
+# ==========================================
+# PIX PAYMENTS (OC-04)
+# ==========================================
+# The order tracking token proves ownership of the order, just like
+# GET /orders/{id}. Wrong/invalid tokens always get the same generic 401
+# before any database access, so payment endpoints never reveal whether
+# another order exists. The charge amount always comes from the stored
+# order total; new request models reject any extra money fields.
+
+
+def _pix_error_status(code: str) -> tuple[int, str]:
+    if code == "order_not_found":
+        return 404, "Order not found"
+    if code == "order_not_payable":
+        return 409, "Order is not payable"
+    if code == "charge_in_progress":
+        return 409, "Payment already in progress"
+    if code == "charge_not_found":
+        return 404, "Charge not found"
+    if code == "charge_not_refundable":
+        return 409, "Charge cannot be refunded"
+    return 503, "Service unavailable"
+
+
+@router.post("/payments/pix")
+async def create_pix_payment(payload: PixChargeRequest, request: Request):
+    """Create (or return the active) Pix charge for a stored order."""
+    _require_order_tracking_token(payload.order_id, request)
+    db = get_admin_db()
+    try:
+        return await pix_payments.create_pix_charge(
+            db, payload.order_id, restaurant_id=payload.restaurant_id
+        )
+    except PixPaymentError as exc:
+        status_code, detail = _pix_error_status(exc.code)
+        if status_code >= 500:
+            logger.error(
+                "pix charge storage error order_id=%s reason=%s",
+                payload.order_id,
+                exc.code,
+            )
+        raise HTTPException(status_code=status_code, detail=detail) from None
+    except PaymentProviderError as exc:
+        logger.warning(
+            "pix charge provider error order_id=%s reason=%s",
+            payload.order_id,
+            getattr(exc, "code", "provider_error"),
+        )
+        raise HTTPException(
+            status_code=502, detail="Payment provider unavailable"
+        ) from None
+    except Exception as exc:
+        logger.error(
+            "pix charge unexpected error order_id=%s error=%s",
+            payload.order_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(status_code=500, detail="Internal server error") from None
+
+
+@router.get("/payments/pix/{order_id}")
+async def get_pix_payment_status(order_id: str, request: Request):
+    """Status fallback when the Pix webhook is delayed.
+
+    Uses the same signed order tracking token as GET /orders/{id} and only
+    returns fields of the order's charge (never customer/order data).
+    """
+    _require_order_tracking_token(order_id, request)
+    db = get_admin_db()
+    try:
+        return await pix_payments.get_pix_status(db, order_id)
+    except PixPaymentError as exc:
+        status_code, detail = _pix_error_status(exc.code)
+        raise HTTPException(status_code=status_code, detail=detail) from None
+    except Exception as exc:
+        logger.error(
+            "pix status unexpected error order_id=%s error=%s",
+            order_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(status_code=500, detail="Internal server error") from None
+
+
+@router.post("/payments/pix/refund")
+async def refund_pix_payment(
+    payload: PixRefundRequest, authorization: str | None = Header(default=None)
+):
+    """Full, idempotent refund of a paid Pix charge (restaurant admin only)."""
+    if not authorization:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    try:
+        identity = await require_user(authorization)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=401, detail="Unauthorized") from None
+    if (
+        not isinstance(identity, dict)
+        or identity.get("role") != "admin"
+        or not identity.get("restaurant_id")
+    ):
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    db = get_admin_db()
+    try:
+        return await pix_payments.refund_pix_charge(
+            db,
+            payload.charge_id,
+            actor_restaurant_id=str(identity["restaurant_id"]),
+            allow_any_restaurant=False,
+        )
+    except PixPaymentError as exc:
+        status_code, detail = _pix_error_status(exc.code)
+        raise HTTPException(status_code=status_code, detail=detail) from None
+    except PaymentProviderError as exc:
+        logger.warning(
+            "pix refund provider error charge_id=%s reason=%s",
+            payload.charge_id,
+            getattr(exc, "code", "provider_error"),
+        )
+        raise HTTPException(
+            status_code=502, detail="Payment provider unavailable"
+        ) from None
+    except Exception as exc:
+        logger.error(
+            "pix refund unexpected error charge_id=%s error=%s",
+            payload.charge_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(status_code=500, detail="Internal server error") from None
 
 
 # ==========================================
@@ -2395,28 +2470,41 @@ async def stripe_webhook(request: Request):
 
 @router.post("/webhook/mercadopago")
 async def mercadopago_webhook(request: Request):
-    """Handle Mercado Pago IPN (Instant Payment Notification)."""
-    from payments import verify_mercadopago_webhook
-
+    """Handle a verified Mercado Pago Pix/payment webhook via OC-03 envelope."""
     payload = await request.body()
-    x_signature = request.headers.get("x-signature", "")
-    x_request_id = request.headers.get("x-request-id", "")
-
-    if not await verify_mercadopago_webhook(payload, x_signature, x_request_id):
-        raise HTTPException(status_code=400, detail="Invalid signature")
+    try:
+        provider = payment_provider.get_payment_provider()
+    except PaymentProviderError as exc:
+        logger.error(
+            "Mercado Pago webhook provider setup failed reason=%s",
+            getattr(exc, "code", "provider_error"),
+        )
+        raise HTTPException(status_code=500, detail="Internal server error") from None
 
     try:
-        body = await request.json()
-    except Exception:
+        event = await provider.interpret_webhook(payload, request.headers)
+    except PaymentProviderInvalidPayload:
+        logger.warning("Mercado Pago webhook rejected: invalid JSON body")
         raise HTTPException(status_code=400, detail="Invalid JSON body") from None
+    except Exception as exc:
+        logger.warning(
+            "Mercado Pago webhook verification failed error=%s",
+            type(exc).__name__,
+        )
+        raise HTTPException(status_code=400, detail="Invalid signature") from None
+    if event is None:
+        logger.warning("Mercado Pago webhook rejected: invalid signature")
+        raise HTTPException(status_code=400, detail="Invalid signature")
 
+    body = event.payload
     db = get_admin_db()
-    event_id = extract_event_id("mercado_pago", body)
+    external_id = event.event_id or extract_event_id("mercado_pago", body)
+    event_type = event.event_type or extract_event_type("mercado_pago", body)
     registration = register_event(
         db,
         provider="mercado_pago",
-        event_type=extract_event_type("mercado_pago", body),
-        external_id=event_id,
+        event_type=event_type,
+        external_id=external_id,
         payload=body,
     )
     if registration.duplicate:
@@ -2424,58 +2512,27 @@ async def mercadopago_webhook(request: Request):
 
     restaurant_id = None
     try:
-        # Mercado Pago sends topic=payment with resource=payment_id
-        topic = body.get("topic") or body.get("type", "")
-        if topic in ("payment", "merchant_order"):
-            resource_id = body.get("resource") or (body.get("data") or {}).get("id", "")
-            if resource_id:
-                headers = {
-                    "Authorization": f"Bearer {os.environ.get('MERCADO_PAGO_ACCESS_TOKEN', '')}",
-                }
-                async with httpx.AsyncClient() as client:
-                    resp = await client.get(
-                        f"https://api.mercadopago.com/v1/payments/{resource_id}", headers=headers
-                    )
-                    if resp.status_code == 200:
-                        payment = resp.json()
-                        if payment.get("status") == "approved":
-                            order_id = payment.get("external_reference", "")
-                            amount = _decimal_money(payment.get("transaction_amount"))
-                            amount_cents = (
-                                int(
-                                    (amount * Decimal("100")).quantize(
-                                        Decimal("1"), rounding=ROUND_HALF_UP
-                                    )
-                                )
-                                if amount is not None
-                                else None
-                            )
-                            if order_id:
-                                restaurant_id = _order_restaurant_id(db, order_id)
-                                outcome = _mark_order_paid_if_matches(
-                                    db,
-                                    order_id,
-                                    amount_cents,
-                                    payment.get("currency_id"),
-                                )
-                                if outcome == "paid":
-                                    logger.info(
-                                        "Mercado Pago payment approved for order %s",
-                                        order_id,
-                                    )
-                                elif outcome != "already_paid":
-                                    logger.warning(
-                                        "Mercado Pago payment not applied for order %s: %s",
-                                        order_id,
-                                        outcome,
-                                    )
-
+        outcome = await pix_payments.process_payment_webhook(db, provider, event)
+        restaurant_id = outcome.restaurant_id
+        if outcome.kind == "ignored":
+            mark_event_ignored(
+                db,
+                registration,
+                restaurant_id=restaurant_id,
+                reason=outcome.reason or "ignored",
+            )
+            return {"status": "ignored"}
         mark_event_processed(db, registration, restaurant_id=restaurant_id)
         return {"status": "ok"}
-
-    except Exception as e:
+    except PaymentProviderError as exc:
         mark_event_error(
-            db, registration, type(e).__name__, restaurant_id=restaurant_id
+            db, registration, exc.code, restaurant_id=restaurant_id
         )
-        logger.error("Error processing Mercado Pago webhook: %s", type(e).__name__)
+        logger.error("Error processing Mercado Pago webhook: %s", exc.code)
+        raise HTTPException(status_code=500, detail="Internal server error") from None
+    except Exception as exc:
+        mark_event_error(
+            db, registration, type(exc).__name__, restaurant_id=restaurant_id
+        )
+        logger.error("Error processing Mercado Pago webhook: %s", type(exc).__name__)
         raise HTTPException(status_code=500, detail="Internal server error") from None

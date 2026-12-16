@@ -19,6 +19,7 @@ Quando um cliente envia qualquer mensagem no WhatsApp de um restaurante, este se
   - [Health Check](#health-check)
   - [WhatsApp Webhook](#whatsapp-webhook)
   - [Criar Pagamento](#criar-pagamento)
+  - [Pix via Mercado Pago](#pix-via-mercado-pago)
   - [Webhook Stripe](#webhook-stripe)
   - [Webhook Mercado Pago](#webhook-mercado-pago)
 - [Fluxo de Funcionamento](#fluxo-de-funcionamento)
@@ -99,8 +100,11 @@ cp .env.example .env
 | `WHATSAPP_INSTANCE_TOKEN`     | ✅           | Token da instância Z-API                                                 |
 | `STRIPE_SECRET_KEY`           | ⚠️          | Chave secreta do Stripe (obrigatório se usar Stripe)                     |
 | `STRIPE_WEBHOOK_SECRET`       | ⚠️          | Secret para verificar webhooks do Stripe (`whsec_...`)                   |
-| `MERCADO_PAGO_ACCESS_TOKEN`   | ⚠️          | Access token do Mercado Pago (obrigatório se usar MP)                    |
-| `MERCADO_PAGO_WEBHOOK_SECRET` | ⚠️          | Secret para verificar webhooks do Mercado Pago                           |
+| `MERCADO_PAGO_ACCESS_TOKEN`   | ⚠️          | Access token do Mercado Pago (obrigatório se usar MP/Pix; teste ou produção conforme a credencial da conta, nunca no código) |
+| `MERCADO_PAGO_WEBHOOK_SECRET` | ⚠️          | Secret para verificar webhooks do Mercado Pago (sem ele o webhook rejeita) |
+| `PIX_PROVIDER`                | ❌           | Provedor da interface de pagamento Pix (vazio = `mercado_pago`; valor desconhecido falha fechado) |
+| `PIX_CHARGE_EXPIRATION_SECONDS` | ❌         | Expiração da cobrança Pix em segundos (vazio = 900; faixa aceita: 60 a 86400) |
+| `PIX_WEBHOOK_URL`             | ⚠️ (Pix)     | URL pública do backend usada como `notification_url` na cobrança Pix (ex.: `https://api.seu-dominio.com.br/webhook/mercadopago`), nunca fixa no código |
 | `PORT`                        | ❌           | Porta do servidor (padrão: `8003`)                                       |
 | `APP_ENV`                     | ❌           | `development` (padrão) ou `production`. Em `production`, origem `*` no CORS é ignorada |
 | `LOG_LEVEL`                   | ❌           | Nível dos logs estruturados em JSON no stdout (`DEBUG`, `INFO` padrão, `WARNING`, `ERROR`, `CRITICAL`) |
@@ -284,6 +288,8 @@ POST /payments/create
 
 Cria uma sessão de pagamento via Stripe (Checkout Session) ou Mercado Pago (Preference).
 
+> O valor cobrado é sempre o total já gravado no pedido, recalculado no servidor. O campo `amount_cents` continua aceito apenas por compatibilidade com clientes antigos e é ignorado; campos extras de valor/desconto/taxa são rejeitados.
+
 **Body:**
 ```json
 {
@@ -300,7 +306,7 @@ Cria uma sessão de pagamento via Stripe (Checkout Session) ou Mercado Pago (Pre
 |------------------|----------|:-----------:|------------------------------------------------|
 | `provider`       | `string` | ✅           | `"stripe"` ou `"mercadopago"`                 |
 | `order_id`       | `string` | ✅           | UUID do pedido no Supabase                    |
-| `amount_cents`   | `int`    | ✅           | Valor em centavos (ex: `4990` = R$ 49,90)     |
+| `amount_cents`   | `int`    | ❌           | Legado: aceito e ignorado; vale o total do pedido |
 | `description`    | `string` | ❌           | Descrição do item no checkout                 |
 | `customer_email` | `string` | ❌           | Email do cliente para recibo                  |
 | `customer_name`  | `string` | ❌           | Nome do cliente (usado no Mercado Pago)       |
@@ -328,6 +334,51 @@ Cria uma sessão de pagamento via Stripe (Checkout Session) ou Mercado Pago (Pre
 
 ---
 
+### Pix via Mercado Pago
+
+```http
+POST /payments/pix
+```
+
+Cria uma cobrança Pix para um pedido existente. Exige o header `X-Order-Tracking-Token` emitido em `POST /orders/create` (mesma prova de posse de `GET /orders/{order_id}`). O valor sempre vem do total gravado do pedido; o body aceita somente `order_id` e, opcionalmente, `restaurant_id` como conferência de vínculo — qualquer campo de valor, desconto ou taxa é rejeitado (`422`). Pedido pago, cancelado, não pagável ou de outro restaurante não gera cobrança.
+
+**Resposta (campos da cobrança):**
+```json
+{
+  "charge_id": "uuid-da-cobranca",
+  "order_id": "uuid-do-pedido",
+  "status": "pending",
+  "amount_cents": 8750,
+  "currency": "BRL",
+  "copy_paste_code": "000201...",
+  "qr_code_base64": "...",
+  "ticket_url": null,
+  "expires_at": "2026-12-16T15:30:00Z",
+  "paid_at": null,
+  "refunded_at": null,
+  "created_at": "2026-12-16T15:15:00Z",
+  "updated_at": "2026-12-16T15:15:00Z"
+}
+```
+
+Uma cobrança pendente ativa é devolvida sem criar outra. Depois de expirada (`status: "expired"`), uma nova cobrança pode ser gerada para o mesmo pedido ainda não pago, sem duplicar cobrança ativa. A expiração é configurável por `PIX_CHARGE_EXPIRATION_SECONDS`.
+
+```http
+GET /payments/pix/{order_id}
+```
+
+Consulta o status da cobrança como reserva quando o webhook atrasa. Exige o mesmo `X-Order-Tracking-Token` de `GET /orders/{order_id}`; token ausente/errado responde `401` genérico sem acessar o banco nem expor dados de outro pedido. Quando a cobrança local ainda está pendente, o núcleo consulta o provedor e só marca o pedido como pago com confirmação e valor/moeda conferidos.
+
+```http
+POST /payments/pix/refund
+```
+
+Estorno integral e idempotente de uma cobrança Pix paga. Requer JWT de admin do restaurante (`Authorization: Bearer ...`); o body aceita somente `charge_id` (valor de estorno nunca vem do cliente, e estorno parcial é rejeitado). O estorno é registrado em `payment_refunds` vinculado ao pedido e à cobrança original, e o `payment_status` do pedido passa a `"refunded"`. Repetir a chamada devolve o estorno já registrado sem chamar o provedor novamente.
+
+> Migration da OC-04: `supabase/migrations/20261216130000_create_payment_charges.sql` (`payment_charges` e `payment_refunds`). Escrita para revisão; **não aplicada**. RLS fechado e acesso somente por `service_role` (o núcleo). Aplique somente após aprovação do André/Muse.
+
+---
+
 ### Webhook Stripe
 
 ```http
@@ -350,9 +401,16 @@ Ao receber o evento `payment_intent.succeeded`, o pedido correspondente é atual
 POST /webhook/mercadopago
 ```
 
-Endpoint para receber notificações IPN do Mercado Pago. Deve ser configurado como `notification_url` na preference.
+Endpoint para receber notificações IPN do Mercado Pago (Preference e cobrança Pix). O núcleo valida a assinatura oficial `x-signature` (`MERCADO_PAGO_WEBHOOK_SECRET`, falha fechado) antes de qualquer acesso ao banco, registra o evento bruto no envelope da OC-03 (`public.external_events`) e processa de forma idempotente: a mesma notificação repetida não duplica efeito nem marca o pedido como pago duas vezes. Divergência de valor/moeda ou pagamento não aprovado não marca o pedido como pago e fica registrada como `ignorado` com motivo seguro em `mensagem_erro`; falha de processamento fica como `erro` e responde `500` genérico. Só há atualização para `payment_status="paid"` / `status="preparing"` após confirmação do provedor e conferência de valor e moeda contra o total gravado.
 
-Ao receber uma notificação de pagamento aprovado (`status: "approved"`), o pedido é atualizado no Supabase da mesma forma que o webhook do Stripe.
+**Passo a passo de configuração do webhook no Mercado Pago (sem valores no repositório):**
+
+1. No painel de desenvolvedor do Mercado Pago, abra sua aplicação e a seção **Webhooks / Notificações**.
+2. Cadastre a URL pública deste backend apontando para `https://<host-publico-do-backend>/webhook/mercadopago` (a mesma URL configurada em `PIX_WEBHOOK_URL`, usada como `notification_url` na cobrança Pix). Não use URL fixa no código.
+3. Habilite os eventos de pagamento (`payment` / `payment.updated` / `payment.created` ou o tópico `payment`) necessários para Pix.
+4. Copie o secret de assinatura exibido pelo Mercado Pago para `MERCADO_PAGO_WEBHOOK_SECRET` e o access token da aplicação para `MERCADO_PAGO_ACCESS_TOKEN`, somente no ambiente/cofre de segredos.
+5. Use credenciais de teste da aplicação para validar em ambiente de teste e credenciais de produção para produção; o ambiente é escolhido pela credencial configurada, não por branch de código. O recebedor é a conta dona dessa credencial (decisão de configuração do André/Muse), nunca fixado no código.
+6. Envie uma notificação de teste pelo painel do Mercado Pago e confira em `GET /internal/integrations/health` o evento do provedor `mercado_pago` como `processado` (ou `ignorado` com motivo em caso de divergência). O payload bruto não é exposto nesse endpoint.
 
 ### iFood centralizado (OC-08)
 
@@ -445,11 +503,14 @@ stripe listen --forward-to localhost:8003/webhook/stripe
 
 ### Mercado Pago
 
-O serviço cria uma **Preference** do Mercado Pago, retornando o `init_point` para redirecionar o cliente.
+O serviço cria uma **Preference** do Mercado Pago (checkout legado, retornando `init_point`) e também cobranças **Pix** pela interface própria do núcleo (`payment_provider.py`), com o adaptador `mercado_pago_provider.py` isolando os detalhes do provedor. As operações da interface são: criar cobrança Pix para o pedido, consultar cobrança, estornar e interpretar webhook (validação oficial de assinatura).
 
 - **Moeda:** BRL (Real Brasileiro)
 - **Referência:** o `order_id` é enviado como `external_reference` para identificar o pedido no webhook
-- **Webhook:** a URL de notificação é automaticamente configurada como `{APP_DOMAIN}/api/proxy/services/cardapiodigital/webhook/mercadopago`
+- **Webhook:** endpoint `POST /webhook/mercadopago`; na cobrança Pix a URL pública vem de `PIX_WEBHOOK_URL`. O webhook legado de Preference continua usando a configuração existente.
+- **Expiração Pix:** `PIX_CHARGE_EXPIRATION_SECONDS` (padrão: 900 segundos)
+- **Credencial:** `MERCADO_PAGO_ACCESS_TOKEN` e `MERCADO_PAGO_WEBHOOK_SECRET` somente por variável de ambiente; teste x produção definido pela credencial configurada, sem chaves reais no código/testes/logs/commits. A conta recebedora é decisão de configuração do André/Muse, não do código.
+- **Migration:** `20261216130000_create_payment_charges.sql` escrita e não aplicada; RLS fechado, acesso somente pelo núcleo (`service_role`).
 
 ---
 
@@ -488,6 +549,10 @@ CardapioDigital/
 ├── external_events.py # Registro único/idempotência de eventos externos (external_events)
 ├── logging_config.py  # Logs estruturados em JSON (sem payload/segredos)
 ├── payments.py        # Integração com Stripe e Mercado Pago
+├── payment_provider.py # Interface de provedor de pagamento (Pix) e fábrica por ambiente
+├── mercado_pago_provider.py # Adaptador Mercado Pago da interface Pix
+├── pix_payments.py    # Serviço de cobrança/consulta/estorno Pix
+├── order_payments.py  # Regras compartilhadas de pedido pagável/pago
 ├── whatsapp.py        # Envio de mensagens via Z-API
 ├── database.py        # Cliente Supabase (Service Role para acesso admin)
 ├── requirements.txt   # Dependências Python
