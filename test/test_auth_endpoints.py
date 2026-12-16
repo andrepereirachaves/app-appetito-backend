@@ -12,6 +12,7 @@ import pytest
 
 USER_ID = "11111111-1111-4111-8111-111111111111"
 RESTAURANT_ID = "22222222-2222-4222-8222-222222222222"
+NEW_RESTAURANT_ID = "33333333-3333-4333-8333-333333333333"
 
 
 class FakeAuthError(Exception):
@@ -22,36 +23,85 @@ class FakeAuthError(Exception):
 
 
 class FakeQuery:
-    def __init__(self, rows):
-        self.rows = rows
+    def __init__(self, admin, table):
+        self.admin = admin
+        self.table = table
+        self.filters = []
+        self.mode = "select"
+        self.payload = None
+        self.limit_value = None
 
     def select(self, *args, **kwargs):
         return self
 
     def eq(self, field, value):
-        self.rows = [r for r in self.rows if r.get(field) == value]
+        self.filters.append((field, value))
         return self
 
     def is_(self, field, value):
         if value == "null":
-            self.rows = [r for r in self.rows if r.get(field) is None]
+            self.filters.append((field, None))
         return self
 
     def limit(self, value):
-        self.rows = self.rows[:value]
+        self.limit_value = value
         return self
 
+    def insert(self, payload):
+        self.mode = "insert"
+        self.payload = payload
+        return self
+
+    def delete(self):
+        self.mode = "delete"
+        return self
+
+    def _filtered(self):
+        rows = self.admin.tables[self.table]
+        for field, value in self.filters:
+            rows = [r for r in rows if r.get(field) == value]
+        return rows
+
     def execute(self):
-        return SimpleNamespace(data=self.rows)
+        if self.mode == "insert":
+            if self.table == "users" and self.admin.fail_users_insert:
+                raise FakeAuthError("insert failed")
+            row = dict(self.payload)
+            row.setdefault("id", NEW_RESTAURANT_ID)
+            row.setdefault("deleted_at", None)
+            self.admin.tables[self.table].append(row)
+            return SimpleNamespace(data=[row])
+        if self.mode == "delete":
+            removed = self._filtered()
+            self.admin.tables[self.table] = [
+                r for r in self.admin.tables[self.table] if r not in removed
+            ]
+            return SimpleNamespace(data=removed)
+        rows = self._filtered()
+        if self.limit_value is not None:
+            rows = rows[: self.limit_value]
+        return SimpleNamespace(data=[dict(r) for r in rows])
 
 
 class FakeAdminDb:
-    def __init__(self, users=None):
-        self.users = users or []
+    def __init__(self, users=None, restaurants=None, fail_users_insert=False):
+        self.tables = {
+            "users": list(users or []),
+            "restaurants": list(restaurants or []),
+        }
+        self.fail_users_insert = fail_users_insert
         self.signed_out = []
         self.auth = SimpleNamespace(
             admin=SimpleNamespace(sign_out=self._sign_out)
         )
+
+    @property
+    def users(self):
+        return self.tables["users"]
+
+    @property
+    def restaurants(self):
+        return self.tables["restaurants"]
 
     def _sign_out(self, token):
         if token != "access-token":
@@ -59,8 +109,7 @@ class FakeAdminDb:
         self.signed_out.append(token)
 
     def from_(self, table):
-        assert table == "users"
-        return FakeQuery(list(self.users))
+        return FakeQuery(self, table)
 
 
 class FakeAuthClient:
@@ -120,8 +169,18 @@ def member_row():
 def auth_mocks():
     state = {}
 
-    def setup(behavior="ok", users=None, configured=True):
-        admin = FakeAdminDb(users=users)
+    def setup(
+        behavior="ok",
+        users=None,
+        configured=True,
+        restaurants=None,
+        fail_users_insert=False,
+    ):
+        admin = FakeAdminDb(
+            users=users,
+            restaurants=restaurants,
+            fail_users_insert=fail_users_insert,
+        )
         auth_client = FakeAuthClient(behavior=behavior) if configured else None
         state["admin"] = admin
         patches = [
@@ -263,3 +322,90 @@ def test_auth_not_configured_fails_closed_503(client, auth_mocks):
     )
     assert res.status_code == 503
     assert res.json()["detail"]["code"] == "auth_not_configured"
+
+
+ONBOARDING_BODY = {
+    "name": "Açaí do Zé",
+    "document": "12345678000199",
+    "phone": "98999990000",
+    "cep": "65000000",
+    "street": "Rua das Flores",
+    "number": "10",
+    "complement": "",
+    "neighborhood": "Centro",
+    "city": "São Luís",
+    "state": "MA",
+}
+
+AUTH_HEADER = {"Authorization": "Bearer access-token"}
+
+
+def test_onboarding_creates_restaurant_and_admin(client, auth_mocks):
+    state = auth_mocks(users=[])
+    res = client.post("/auth/onboarding", json=ONBOARDING_BODY, headers=AUTH_HEADER)
+    assert res.status_code == 201
+    body = res.json()
+    assert body == {
+        "restaurant_id": NEW_RESTAURANT_ID,
+        "role": "admin",
+        "slug": "acai-do-ze",
+        "already_onboarded": False,
+    }
+    restaurant = state["admin"].restaurants[0]
+    assert restaurant["name"] == "Açaí do Zé"
+    assert restaurant["active"] is True
+    assert restaurant["config_json"]["address"]["city"] == "São Luís"
+    user = state["admin"].users[0]
+    assert user["id"] == USER_ID
+    assert user["restaurant_id"] == NEW_RESTAURANT_ID
+    assert user["email"] == "dono@teste.local"
+    assert user["role"] == "admin"
+
+
+def test_onboarding_idempotent_with_membership(client, auth_mocks):
+    state = auth_mocks(users=[member_row()])
+    res = client.post("/auth/onboarding", json=ONBOARDING_BODY, headers=AUTH_HEADER)
+    assert res.status_code == 200
+    assert res.json() == {
+        "restaurant_id": RESTAURANT_ID,
+        "role": "admin",
+        "already_onboarded": True,
+    }
+    assert state["admin"].restaurants == []
+    assert len(state["admin"].users) == 1
+
+
+def test_onboarding_slug_suffix_on_conflict(client, auth_mocks):
+    state = auth_mocks(
+        users=[],
+        restaurants=[{"id": RESTAURANT_ID, "slug": "acai-do-ze", "deleted_at": None}],
+    )
+    res = client.post("/auth/onboarding", json=ONBOARDING_BODY, headers=AUTH_HEADER)
+    assert res.status_code == 201
+    assert res.json()["slug"] == "acai-do-ze-2"
+    assert len(state["admin"].restaurants) == 2
+
+
+def test_onboarding_compensates_when_membership_fails(client, auth_mocks):
+    state = auth_mocks(users=[], fail_users_insert=True)
+    res = client.post("/auth/onboarding", json=ONBOARDING_BODY, headers=AUTH_HEADER)
+    assert res.status_code == 503
+    assert res.json()["detail"]["code"] == "onboarding_unavailable"
+    assert state["admin"].restaurants == []
+    assert state["admin"].users == []
+
+
+def test_onboarding_without_token_401(client, auth_mocks):
+    auth_mocks(users=[])
+    res = client.post("/auth/onboarding", json=ONBOARDING_BODY)
+    assert res.status_code == 401
+
+
+def test_onboarding_invalid_body_422(client, auth_mocks):
+    auth_mocks(users=[])
+    res = client.post(
+        "/auth/onboarding",
+        json={"name": "  ", "campo_extra": "x"},
+        headers=AUTH_HEADER,
+    )
+    assert res.status_code == 422

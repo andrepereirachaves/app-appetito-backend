@@ -10,8 +10,10 @@ internal detail, no tokens in logs.
 
 import logging
 import re
+import unicodedata
 
 from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from database import get_admin_db, get_auth_client
@@ -208,3 +210,145 @@ async def logout(authorization: str | None = Header(default=None)):
 @auth_router.get("/me")
 async def me(identity: dict = Depends(require_user)):
     return {"user": identity}
+
+
+class OnboardingPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120)
+    document: str = Field(default="", max_length=20)
+    phone: str = Field(default="", max_length=20)
+    cep: str = Field(default="", max_length=9)
+    street: str = Field(default="", max_length=160)
+    number: str = Field(default="", max_length=20)
+    complement: str = Field(default="", max_length=80)
+    neighborhood: str = Field(default="", max_length=80)
+    city: str = Field(default="", max_length=80)
+    state: str = Field(default="", max_length=30)
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def strip_strings(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("name")
+    @classmethod
+    def name_not_blank(cls, value: str) -> str:
+        if not value:
+            raise ValueError("name is required")
+        return value
+
+
+def _slugify(name: str) -> str:
+    normalized = unicodedata.normalize("NFKD", name)
+    ascii_name = normalized.encode("ascii", "ignore").decode("ascii").lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_name).strip("-")[:60].strip("-")
+    return slug or "restaurante"
+
+
+def _onboarding_unavailable() -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail={"code": "onboarding_unavailable", "message": "Onboarding unavailable"},
+    )
+
+
+def _unique_slug(db, base_slug: str) -> str:
+    candidate = base_slug
+    for suffix in range(2, 52):
+        result = (
+            db.from_("restaurants")
+            .select("id")
+            .eq("slug", candidate)
+            .limit(1)
+            .execute()
+        )
+        if not (result.data or []):
+            return candidate
+        candidate = f"{base_slug[: 60 - len(str(suffix)) - 1]}-{suffix}"
+    raise _onboarding_unavailable()
+
+
+@auth_router.post("/onboarding", status_code=201)
+async def onboarding(
+    payload: OnboardingPayload,
+    identity: dict = Depends(require_user),
+):
+    """Create the restaurant and the admin membership for a confirmed user.
+
+    Idempotent: a user who already has membership gets the existing
+    restaurant back and nothing is created. No subscription/trial here.
+    """
+    if identity.get("restaurant_id"):
+        return JSONResponse(
+            status_code=200,
+            content={
+                "restaurant_id": identity["restaurant_id"],
+                "role": identity.get("role"),
+                "already_onboarded": True,
+            },
+        )
+    if not identity.get("email"):
+        raise _onboarding_unavailable()
+
+    db = get_admin_db()
+    try:
+        slug = _unique_slug(db, _slugify(payload.name))
+        created = (
+            db.from_("restaurants")
+            .insert(
+                {
+                    "name": payload.name,
+                    "document": payload.document or None,
+                    "slug": slug,
+                    "active": True,
+                    "phone": payload.phone or None,
+                    "config_json": {
+                        "address": {
+                            "cep": payload.cep,
+                            "street": payload.street,
+                            "number": payload.number,
+                            "complement": payload.complement,
+                            "neighborhood": payload.neighborhood,
+                            "city": payload.city,
+                            "state": payload.state,
+                        }
+                    },
+                }
+            )
+            .execute()
+        )
+        rows = created.data or []
+        if not rows or not rows[0].get("id"):
+            raise _onboarding_unavailable()
+        restaurant_id = rows[0]["id"]
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("onboarding restaurant creation failed")
+        raise _onboarding_unavailable()
+
+    try:
+        db.from_("users").insert(
+            {
+                "id": identity["id"],
+                "restaurant_id": restaurant_id,
+                "email": identity["email"],
+                "name": payload.name,
+                "role": "admin",
+            }
+        ).execute()
+    except Exception:
+        logger.exception("onboarding membership creation failed; compensating")
+        try:
+            db.from_("restaurants").delete().eq("id", restaurant_id).execute()
+        except Exception:
+            logger.exception("onboarding compensation failed")
+        raise _onboarding_unavailable()
+
+    return {
+        "restaurant_id": restaurant_id,
+        "role": "admin",
+        "slug": slug,
+        "already_onboarded": False,
+    }
