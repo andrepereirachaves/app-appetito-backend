@@ -3,6 +3,11 @@
 !.env.example
 __pycache__/
 *.pyc
+.venv/
+venv/
+.pytest_cache/
+*.log
 .git/
 test/
 supabase/
+docker-compose.yml
