@@ -1402,6 +1402,17 @@ async def ifood_order_action(external_order_id: str, action: str, payload: dict 
     ).eq("order_source", "ifood").limit(1).execute()
     if not getattr(order, "data", None):
         raise HTTPException(status_code=404, detail="Order not found")
+    client = IfoodClient()
+    cancellation_reason = None
+    if action == "cancel":
+        cancellation_reason = str((payload or {}).get("reason_code") or "")
+        try:
+            reasons = client.cancellation_reasons(external_order_id)
+        except IfoodError:
+            raise HTTPException(status_code=503, detail="iFood unavailable") from None
+        allowed_reasons = {str(r.get("code") or r.get("id") or "") for r in reasons}
+        if not cancellation_reason or cancellation_reason not in allowed_reasons:
+            raise HTTPException(status_code=422, detail="Invalid cancellation reason")
     current_status = str(order.data[0].get("status") or "").lower()
     completed_for_action = {
         "confirm": {"preparing", "confirmed"},
@@ -1442,19 +1453,13 @@ async def ifood_order_action(external_order_id: str, action: str, payload: dict 
     except Exception:
         # Unique constraint makes concurrent identical command attempts single-writer.
         raise HTTPException(status_code=409, detail="Action already requested") from None
-    client = IfoodClient()
     try:
         if action == "confirm":
             client.get_order(external_order_id)  # iFood requires a detail query first
             client.confirm(external_order_id)
             status = "confirmation_requested"
         elif action == "cancel":
-            reason = str((payload or {}).get("reason_code") or "")
-            reasons = client.cancellation_reasons(external_order_id)
-            allowed = {str(r.get("code") or r.get("id") or "") for r in reasons}
-            if not reason or reason not in allowed:
-                raise HTTPException(status_code=422, detail="Invalid cancellation reason")
-            client.cancel(external_order_id, reason)
+            client.cancel(external_order_id, cancellation_reason)
             status = "cancellation_requested"
         elif action == "ready":
             client.ready_to_pickup(external_order_id)

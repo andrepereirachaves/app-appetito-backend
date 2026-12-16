@@ -63,6 +63,7 @@ class Query:
         rows = self._rows()
         if self.action == "insert":
             batch = self.data if isinstance(self.data, list) else [self.data]
+            inserted_rows = []
             for entry in batch:
                 if self.table == "external_events" and any(
                     row.get("provedor") == entry.get("provedor") and
@@ -72,7 +73,8 @@ class Query:
                     raise RuntimeError("unique")
                 row = {"id": f"{self.table}-{len(self.db.tables[self.table]) + 1}", **deepcopy(entry)}
                 self.db.tables[self.table].append(row)
-            return DbResponse(batch if self.table != "external_events" else self.db.tables[self.table][-len(batch):])
+                inserted_rows.append(deepcopy(row))
+            return DbResponse(inserted_rows)
         if self.action == "upsert":
             row = deepcopy(self.data)
             rows[:] = [r for r in rows if r.get("restaurant_id") != row.get("restaurant_id")]
@@ -214,6 +216,7 @@ def test_all_order_commands_use_provider_adapter_and_cancel_reason_is_official(c
         response = client.post("/internal/ifood/orders/ifood-order-1/cancel",
                                json={"reason_code": "INVALID"})
         assert response.status_code == 422
+        db.tables["orders"][0]["status"] = "new"
         response = client.post("/internal/ifood/orders/ifood-order-1/cancel",
                                json={"reason_code": "OUT_OF_STOCK"})
         assert response.status_code == 200
