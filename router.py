@@ -13,7 +13,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Literal
 
 import httpx
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from auth_router import require_user
@@ -24,6 +24,14 @@ from external_events import (
     mark_processed as mark_event_processed,
     register_event,
     summarize_providers,
+)
+from ifood_integration import (
+    IfoodClient,
+    IfoodError,
+    event_id as ifood_event_id,
+    event_type as ifood_event_type,
+    process_event as process_ifood_event,
+    verify_signature as verify_ifood_signature,
 )
 from meta import send_facebook_menu_link, send_instagram_menu_link
 from order_payments import (
@@ -1261,6 +1269,220 @@ async def ubereats_webhook(request: Request):
         )
         logger.error("Error processing UberEats webhook: %s", type(e).__name__)
         raise HTTPException(status_code=500, detail="Internal server error") from None
+
+
+# ==========================================
+# IFOOD CENTRALIZED ORDERS
+# ==========================================
+
+
+@router.post("/webhook/ifood")
+async def ifood_webhook(request: Request, background_tasks: BackgroundTasks):
+    """Prepared signed webhook; remains unconfigured in the iFood portal."""
+    raw = await request.body()
+    if not verify_ifood_signature(raw, request.headers.get("x-ifood-signature")):
+        raise HTTPException(status_code=401, detail="Invalid webhook signature")
+    try:
+        event = json.loads(raw)
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="Invalid JSON body") from None
+    if not isinstance(event, dict) or not ifood_event_id(event):
+        raise HTTPException(status_code=400, detail="Invalid event")
+    db = get_admin_db()
+    registration = register_event(
+        db, provider="ifood", event_type=ifood_event_type(event),
+        external_id=ifood_event_id(event), payload=event,
+    )
+    if not registration.available:
+        raise HTTPException(status_code=503, detail="Event storage unavailable")
+    if registration.duplicate:
+        return {"status": "duplicate"}
+    background_tasks.add_task(process_ifood_event, db, IfoodClient(), event, registration)
+    return {"status": "accepted"}
+
+
+@router.put("/internal/ifood/settings")
+async def configure_ifood_restaurant(payload: dict, authorization: str | None = Header(default=None)):
+    """Bind the authenticated admin's restaurant to its merchant and command mode."""
+    if not authorization:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    identity = await require_user(authorization)
+    restaurant_id = identity.get("restaurant_id")
+    if identity.get("role") != "admin" or not restaurant_id:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    merchant_id = str(payload.get("merchant_id") or "").strip()
+    order_mode = str(payload.get("order_mode") or "centralized").strip().lower()
+    if not merchant_id or len(merchant_id) > 120 or order_mode not in {"centralized", "local"}:
+        raise HTTPException(status_code=422, detail="Invalid iFood settings")
+    try:
+        result = get_admin_db().from_("ifood_restaurant_settings").upsert(
+            {"restaurant_id": restaurant_id, "merchant_id": merchant_id,
+             "order_mode": order_mode, "updated_at": datetime.now(UTC).isoformat()},
+            on_conflict="restaurant_id",
+        ).execute()
+    except Exception as exc:
+        logger.warning("iFood settings save failed error=%s", type(exc).__name__)
+        raise HTTPException(status_code=409, detail="Merchant binding unavailable") from None
+    return {"status": "saved", "order_mode": order_mode}
+
+
+@router.get("/internal/ifood/status")
+async def ifood_status(authorization: str | None = Header(default=None)):
+    """Simple restaurant-scoped connection and event health for the panel."""
+    identity = await require_user(authorization)
+    restaurant_id = identity.get("restaurant_id")
+    if identity.get("role") != "admin" or not restaurant_id:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    db = get_admin_db()
+    settings = db.from_("ifood_restaurant_settings").select(
+        "merchant_id, order_mode"
+    ).eq("restaurant_id", restaurant_id).limit(1).execute()
+    configured = bool(getattr(settings, "data", None))
+    summary = summarize_providers(db, restaurant_id=restaurant_id, providers=("ifood",))
+    if summary is None:
+        raise HTTPException(status_code=503, detail="Integration events unavailable")
+    info = summary[0]
+    unlinked_errors = db.from_("external_events").select("id").eq(
+        "provedor", "ifood"
+    ).eq("status", "erro").is_("restaurant_id", "null").limit(100).execute()
+    has_error = bool(info.get("ultimo_erro"))
+    last_event = info.get("ultimo_evento")
+    connection = (
+        "não configurada" if not configured else
+        "com erro recente" if has_error else
+        "aguardando primeiro evento" if not last_event else "sem erros recentes"
+    )
+    return {
+        "connection": connection,
+        "polling_enabled": os.environ.get("IFOOD_POLLING_ENABLED", "false").lower() in {"1", "true", "yes", "on"},
+        "order_mode": settings.data[0].get("order_mode") if configured else None,
+        "last_event": last_event,
+        "last_error": info.get("ultimo_erro"),
+        "unlinked_configuration_errors": len(getattr(unlinked_errors, "data", None) or []),
+    }
+
+
+@router.get("/internal/ifood/cancellation-reasons/{external_order_id}")
+async def ifood_cancellation_reasons(external_order_id: str, authorization: str | None = Header(default=None)):
+    identity = await require_user(authorization)
+    restaurant_id = identity.get("restaurant_id")
+    if identity.get("role") != "admin" or not restaurant_id:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    db = get_admin_db()
+    order = db.from_("orders").select("id").eq("restaurant_id", restaurant_id).eq(
+        "external_order_id", external_order_id
+    ).eq("order_source", "ifood").limit(1).execute()
+    if not getattr(order, "data", None):
+        raise HTTPException(status_code=404, detail="Order not found")
+    try:
+        return {"reasons": IfoodClient().cancellation_reasons(external_order_id)}
+    except IfoodError:
+        raise HTTPException(status_code=503, detail="iFood unavailable") from None
+
+
+@router.post("/internal/ifood/orders/{external_order_id}/{action}")
+async def ifood_order_action(external_order_id: str, action: str, payload: dict | None = None,
+                             authorization: str | None = Header(default=None)):
+    identity = await require_user(authorization)
+    restaurant_id = identity.get("restaurant_id")
+    if identity.get("role") != "admin" or not restaurant_id:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    if action not in {"confirm", "cancel", "ready", "dispatch"}:
+        raise HTTPException(status_code=404, detail="Action not found")
+    db = get_admin_db()
+    settings = db.from_("ifood_restaurant_settings").select("order_mode").eq(
+        "restaurant_id", restaurant_id
+    ).limit(1).execute()
+    if not getattr(settings, "data", None):
+        raise HTTPException(status_code=409, detail="iFood not configured")
+    if settings.data[0].get("order_mode") != "centralized":
+        raise HTTPException(status_code=409, detail="Order actions are managed by the local app")
+    order = db.from_("orders").select("id, status, ifood_delivery_by").eq("restaurant_id", restaurant_id).eq(
+        "external_order_id", external_order_id
+    ).eq("order_source", "ifood").limit(1).execute()
+    if not getattr(order, "data", None):
+        raise HTTPException(status_code=404, detail="Order not found")
+    client = IfoodClient()
+    cancellation_reason = None
+    if action == "cancel":
+        cancellation_reason = str((payload or {}).get("reason_code") or "")
+        try:
+            reasons = client.cancellation_reasons(external_order_id)
+        except IfoodError:
+            raise HTTPException(status_code=503, detail="iFood unavailable") from None
+        allowed_reasons = {str(r.get("code") or r.get("id") or "") for r in reasons}
+        if not cancellation_reason or cancellation_reason not in allowed_reasons:
+            raise HTTPException(status_code=422, detail="Invalid cancellation reason")
+    current_status = str(order.data[0].get("status") or "").lower()
+    completed_for_action = {
+        "confirm": {"preparing", "confirmed"},
+        "cancel": {"cancelled", "canceled"},
+        "ready": {"ready", "ready_to_pickup"},
+        "dispatch": {"dispatched", "delivered"},
+    }
+    if current_status in completed_for_action[action]:
+        return {"status": "already_done"}
+    allowed_from = {
+        "confirm": {"", "new", "pending", "placed"},
+        "cancel": {"", "new", "pending", "placed", "preparing", "confirmed"},
+        "ready": {"", "preparing", "confirmed"},
+        "dispatch": {"ready", "ready_to_pickup"},
+    }
+    if current_status not in allowed_from[action]:
+        raise HTTPException(status_code=409, detail="Order state does not allow this action")
+
+    action_query = db.from_("ifood_order_actions").select("id, status").eq(
+        "restaurant_id", restaurant_id
+    ).eq("external_order_id", external_order_id).eq("action", action).limit(1).execute()
+    previous = (getattr(action_query, "data", None) or [None])[0]
+    if previous and previous.get("status") in {"requesting", "sent"}:
+        return {"status": "already_requested"}
+    try:
+        action_row = {
+            "restaurant_id": restaurant_id,
+            "external_order_id": external_order_id,
+            "action": action,
+            "reason_code": (payload or {}).get("reason_code") if action == "cancel" else None,
+            "status": "requesting",
+            "updated_at": datetime.now(UTC).isoformat(),
+        }
+        if previous:
+            db.from_("ifood_order_actions").update(action_row).eq("id", previous["id"]).execute()
+        else:
+            db.from_("ifood_order_actions").insert(action_row).execute()
+    except Exception:
+        # Unique constraint makes concurrent identical command attempts single-writer.
+        raise HTTPException(status_code=409, detail="Action already requested") from None
+    try:
+        if action == "confirm":
+            client.get_order(external_order_id)  # iFood requires a detail query first
+            client.confirm(external_order_id)
+            status = "confirmation_requested"
+        elif action == "cancel":
+            client.cancel(external_order_id, cancellation_reason)
+            status = "cancellation_requested"
+        elif action == "ready":
+            client.ready_to_pickup(external_order_id)
+            status = "ready_requested"
+        else:
+            if str(order.data[0].get("ifood_delivery_by") or "").upper() != "MERCHANT":
+                raise HTTPException(status_code=409, detail="Dispatch is only for own delivery")
+            client.dispatch(external_order_id)
+            status = "dispatch_requested"
+        db.from_("ifood_order_actions").update({"status": "sent", "updated_at": datetime.now(UTC).isoformat()}).eq(
+            "restaurant_id", restaurant_id
+        ).eq("external_order_id", external_order_id).eq("action", action).execute()
+        return {"status": status}
+    except HTTPException:
+        db.from_("ifood_order_actions").update({"status": "failed", "updated_at": datetime.now(UTC).isoformat()}).eq(
+            "restaurant_id", restaurant_id
+        ).eq("external_order_id", external_order_id).eq("action", action).execute()
+        raise
+    except IfoodError:
+        db.from_("ifood_order_actions").update({"status": "failed", "updated_at": datetime.now(UTC).isoformat()}).eq(
+            "restaurant_id", restaurant_id
+        ).eq("external_order_id", external_order_id).eq("action", action).execute()
+        raise HTTPException(status_code=503, detail="iFood unavailable") from None
 
 
 # ==========================================

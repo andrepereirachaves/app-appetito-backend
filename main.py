@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from auth_router import auth_router
 from logging_config import configure_logging
 from router import router
+from ifood_integration import start_polling_worker
 from security import (
     BodySizeLimitMiddleware,
     RateLimitMiddleware,
@@ -47,7 +48,7 @@ app.add_middleware(
     allow_origins=_origins,
     allow_credentials=_allow_credentials,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization", "X-Order-Tracking-Token", "Stripe-Signature", "X-Signature", "X-Request-Id", "X-Hub-Signature-256", "X-Telegram-Bot-Api-Secret-Token", "X-Webhook-Secret"],
+    allow_headers=["Content-Type", "Authorization", "X-Order-Tracking-Token", "Stripe-Signature", "X-Signature", "X-Request-Id", "X-Hub-Signature-256", "X-Telegram-Bot-Api-Secret-Token", "X-Webhook-Secret", "X-IFood-Signature"],
 )
 
 app.add_middleware(SecurityHeadersMiddleware)
@@ -56,6 +57,12 @@ app.add_middleware(BodySizeLimitMiddleware)
 
 app.include_router(router)
 app.include_router(auth_router)
+
+
+@app.on_event("startup")
+async def start_ifood_polling():
+    # Disabled unless explicitly enabled. Poll failures are isolated in its worker.
+    start_polling_worker()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8003"))
