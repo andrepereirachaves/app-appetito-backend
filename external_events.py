@@ -64,11 +64,19 @@ _SAFE_COLUMNS = (
 _MAX_EXTERNAL_ID_LENGTH = 512
 _MAX_EVENT_TYPE_LENGTH = 120
 _MAX_ERROR_LENGTH = 200
+# Evento preso em ``recebido`` por mais que isso pode ser reprocessado na
+# proxima entrega (o processo anterior provavelmente morreu no meio).
+_RETRY_AFTER_STALE = timedelta(minutes=5)
 
 
 @dataclass(frozen=True)
 class EventRegistration:
-    """Resultado do registro de um evento externo."""
+    """Resultado do registro de um evento externo.
+
+    ``retry_claimed`` indica que a linha existente em ``erro``/``recebido``
+    antigo foi reivindicada por esta entrega; ``tentativas`` ja inclui esta
+    tentativa nesse caso.
+    """
 
     event_id: str | None
     external_id: str
@@ -76,6 +84,7 @@ class EventRegistration:
     duplicate: bool
     available: bool
     tentativas: int = 0
+    retry_claimed: bool = False
 
 
 def normalize_provider(provider: str) -> str:
@@ -139,6 +148,115 @@ def _select_by_external_id(db, provider: str, external_id: str) -> dict | None:
     return rows[0] if rows else None
 
 
+def _duplicate_registration(
+    provider: str, external: str, row: dict | None
+) -> EventRegistration:
+    return EventRegistration(
+        event_id=_row_id(row),
+        external_id=external,
+        provider=provider,
+        duplicate=True,
+        available=True,
+        tentativas=int((row or {}).get("tentativas") or 0),
+    )
+
+
+def _claim_retry(
+    db,
+    existing: dict,
+    *,
+    provider: str,
+    external: str,
+    event_type: str,
+    payload: Any,
+) -> EventRegistration:
+    """Reivindica de forma condicional um evento em ``erro`` ou ``recebido`` antigo.
+
+    A atualizacao so afeta a linha se o status ainda for o esperado (e, no
+    caso de ``recebido``, se ``recebido_em`` for anterior ao corte de 5 min).
+    Se outra entrega ganhou a corrida, nenhuma linha e afetada e respondemos
+    duplicidade sem reprocessar.
+    """
+    event_id = _row_id(existing)
+    status = existing.get("status")
+    if not event_id or status not in (STATUS_ERROR, STATUS_RECEIVED):
+        return _duplicate_registration(provider, external, existing)
+
+    previous_attempts = int(existing.get("tentativas") or 0)
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    data = {
+        "status": STATUS_RECEIVED,
+        "tentativas": previous_attempts + 1,
+        "mensagem_erro": None,
+        "processado_em": None,
+        "atualizado_em": now,
+        "recebido_em": now,
+        "payload": _safe_payload(payload),
+        "tipo_evento": event_type,
+    }
+
+    try:
+        query = db.from_(TABLE).update(data).eq("id", event_id).eq("status", status)
+        if status == STATUS_RECEIVED:
+            cutoff = (now_dt - _RETRY_AFTER_STALE).isoformat()
+            query = query.lt("recebido_em", cutoff)
+        resp = query.select(_SAFE_COLUMNS).execute()
+    except Exception as exc:
+        # Sem conseguir reivindicar com seguranca, nao reprocessa em paralelo.
+        logger.warning(
+            "external_events retry claim failed provider=%s event=%s error=%s",
+            provider,
+            external,
+            type(exc).__name__,
+        )
+        return EventRegistration(
+            event_id=event_id,
+            external_id=external,
+            provider=provider,
+            duplicate=True,
+            available=False,
+            tentativas=previous_attempts,
+        )
+
+    rows = getattr(resp, "data", None) or []
+    if not rows:
+        logger.info(
+            "external_events retry not claimed provider=%s event=%s status=%s",
+            provider,
+            external,
+            status,
+        )
+        return EventRegistration(
+            event_id=event_id,
+            external_id=external,
+            provider=provider,
+            duplicate=True,
+            available=True,
+            tentativas=previous_attempts,
+        )
+
+    updated = rows[0]
+    tentativas = int(updated.get("tentativas") or previous_attempts + 1)
+    logger.info(
+        "external_events retry claimed provider=%s event=%s previous_status=%s "
+        "tentativas=%s",
+        provider,
+        external,
+        status,
+        tentativas,
+    )
+    return EventRegistration(
+        event_id=event_id,
+        external_id=external,
+        provider=provider,
+        duplicate=False,
+        available=True,
+        tentativas=tentativas,
+        retry_claimed=True,
+    )
+
+
 def register_event(
     db,
     *,
@@ -151,10 +269,15 @@ def register_event(
     """Registra o evento bruto como ``recebido`` ou detecta duplicidade.
 
     Deve ser chamada depois da validacao de assinatura/token. Se a insercao
-    violar o indice unico, busca a linha existente e devolve ``duplicate=True``
-    para o chamador responder sucesso sem reprocessar. Se a tabela nao existir
-    (ou o banco falhar), loga o tipo do erro e o id do evento, e devolve
-    ``available=False`` para o webhook continuar sem derrubar a integracao.
+    violar o indice unico, a linha existente decide:
+    - ``processado``/``ignorado``: duplicidade, nao reprocessa;
+    - ``erro``: reprocessa (volta a ``recebido``, incrementa ``tentativas``);
+    - ``recebido`` com mais de 5 minutos: reprocessa;
+    - ``recebido`` recente: duplicidade, para nao processar em paralelo.
+
+    Se a tabela nao existir (ou o banco falhar), loga o tipo do erro e o id do
+    evento, e devolve ``available=False`` para o webhook continuar sem derrubar
+    a integracao.
     """
     provider = normalize_provider(provider)
     external = str(external_id or "").strip() or _fallback_external_id(payload)
@@ -211,28 +334,43 @@ def register_event(
             )
             return EventRegistration(None, external, provider, False, False)
 
-        if existing:
-            logger.info(
-                "external_events duplicate provider=%s event=%s",
+        if not existing:
+            logger.warning(
+                "external_events unavailable provider=%s event=%s error=%s",
                 provider,
                 external,
+                type(insert_exc).__name__,
             )
-            return EventRegistration(
-                event_id=_row_id(existing),
-                external_id=external,
+            return EventRegistration(None, external, provider, False, False)
+
+        status = existing.get("status")
+        if status in (STATUS_PROCESSED, STATUS_IGNORED):
+            logger.info(
+                "external_events duplicate provider=%s event=%s status=%s",
+                provider,
+                external,
+                status,
+            )
+            return _duplicate_registration(provider, external, existing)
+
+        if status in (STATUS_ERROR, STATUS_RECEIVED):
+            return _claim_retry(
+                db,
+                existing,
                 provider=provider,
-                duplicate=True,
-                available=True,
-                tentativas=int(existing.get("tentativas") or 0),
+                external=external,
+                event_type=event_type,
+                payload=payload,
             )
 
+        # Status desconhecido: por seguranca nao reprocessa.
         logger.warning(
-            "external_events unavailable provider=%s event=%s error=%s",
+            "external_events unknown status provider=%s event=%s status=%s",
             provider,
             external,
-            type(insert_exc).__name__,
+            status,
         )
-        return EventRegistration(None, external, provider, False, False)
+        return _duplicate_registration(provider, external, existing)
 
 
 def _update_event(
@@ -279,10 +417,14 @@ def mark_error(
 ) -> bool:
     """Marca o evento como erro guardando apenas o tipo/resumo, sem payload."""
     now = _utc_now()
+    attempts = int(registration.tentativas or 0)
+    if not registration.retry_claimed:
+        # A reivindicacao de retry ja incrementou ``tentativas`` no banco.
+        attempts += 1
     data: dict[str, Any] = {
         "status": STATUS_ERROR,
         "mensagem_erro": _summarize_error(error),
-        "tentativas": int(registration.tentativas or 0) + 1,
+        "tentativas": attempts,
         "processado_em": now,
         "atualizado_em": now,
     }

@@ -64,6 +64,12 @@ class FakeQuery:
         )
         return self
 
+    def lt(self, field, value):
+        self.filters.append(
+            lambda row, f=field, v=value: row.get(f) is not None and row.get(f) < v
+        )
+        return self
+
     def order(self, field, desc=False, **kwargs):
         self.order_by = field
         self.order_desc = bool(kwargs.get("desc", desc))
@@ -139,15 +145,44 @@ class FakeQuery:
 
 
 class FakeDB:
-    def __init__(self, tables=None, fail_tables=()):
+    def __init__(self, tables=None, fail_tables=(), fail_first_order_insert=False):
         self.tables = deepcopy(tables or {})
         self.fail_tables = set(fail_tables)
+        self.fail_first_order_insert = fail_first_order_insert
         self.seq = 0
         self.inserts = []
         self.updates = []
 
     def from_(self, table):
-        return FakeQuery(self, table)
+        query = FakeQuery(self, table)
+        if table == "orders" and self.fail_first_order_insert:
+            original_execute = query.execute
+
+            def execute():
+                if query.operation == "insert" and self.fail_first_order_insert:
+                    self.fail_first_order_insert = False
+                    raise RuntimeError("orders insert failed with database detail")
+                return original_execute()
+
+            query.execute = execute
+        return query
+
+
+class RaceLostDB(FakeDB):
+    """Simula outra entrega ganhando a corrida na atualizacao condicional."""
+
+    def from_(self, table):
+        query = super().from_(table)
+        if table == "external_events":
+            original_execute = query.execute
+
+            def execute():
+                if query.operation == "update":
+                    return FakeResponse([])
+                return original_execute()
+
+            query.execute = execute
+        return query
 
 
 def now_iso(minutes_ago=0):
@@ -640,6 +675,299 @@ class TestWebhookEnvelope:
         assert event["provedor"] == "ubereats"
         assert event["status"] == "processado"
         assert event["restaurant_id"] == "rest-1"
+
+    def test_retry_after_error_reprocesses_and_effect_happens_once(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("UBEREATS_WEBHOOK_SECRET", "ue-secret")
+        db = FakeDB(
+            {
+                "restaurants": [restaurant()],
+                "orders": [],
+                "external_events": [],
+            },
+            fail_first_order_insert=True,
+        )
+        body = {
+            "event": "order.created",
+            "store_id": "store-1",
+            "data": {
+                "order_id": "ue-retry-1",
+                "total": 10,
+                "customer": {"name": "Ana"},
+            },
+        }
+        with patch("router.get_admin_db", return_value=db):
+            first = router_test_client().post(
+                "/webhook/ubereats?secret=ue-secret", json=body
+            )
+            event = db.tables["external_events"][0]
+            assert event["status"] == "erro"
+            assert event["tentativas"] == 1
+            assert event["mensagem_erro"] == "RuntimeError"
+            assert db.tables["orders"] == []
+
+            second = router_test_client().post(
+                "/webhook/ubereats?secret=ue-secret", json=body
+            )
+
+        assert first.status_code == 500
+        assert first.json() == {"detail": "Internal server error"}
+        assert "database detail" not in first.text
+        assert second.status_code == 200, second.text
+        assert second.json() == {"status": "ok"}
+
+        assert len(db.tables["orders"]) == 1
+        assert db.tables["orders"][0]["external_id"] == "ue-retry-1"
+        event = db.tables["external_events"][0]
+        assert event["status"] == "processado"
+        assert event["tentativas"] == 2
+        assert event["mensagem_erro"] is None
+        assert event["processado_em"] is not None
+        assert event["restaurant_id"] == "rest-1"
+
+    def test_retry_after_processed_returns_duplicate_without_effect(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("WHATSAPP_WEBHOOK_SECRET", "wa-secret")
+        db = FakeDB(
+            {"restaurants": [restaurant()], "external_events": []}
+        )
+        send = AsyncMock()
+        body = whatsapp_body(message_id="msg-processed-1")
+        with (
+            patch("router.get_admin_db", return_value=db),
+            patch("router.send_wa_menu_link", send),
+        ):
+            first = router_test_client().post(
+                "/webhook/whatsapp",
+                json=body,
+                headers={"x-webhook-secret": "wa-secret"},
+            )
+            event_before = deepcopy(db.tables["external_events"][0])
+            second = router_test_client().post(
+                "/webhook/whatsapp",
+                json=body,
+                headers={"x-webhook-secret": "wa-secret"},
+            )
+
+        assert first.status_code == 200, first.text
+        assert first.json()["status"] == "sent"
+        assert second.status_code == 200, second.text
+        assert second.json() == {"status": "duplicate"}
+        assert send.await_count == 1
+        event = db.tables["external_events"][0]
+        assert event["status"] == "processado"
+        assert event["tentativas"] == event_before["tentativas"]
+        assert event["recebido_em"] == event_before["recebido_em"]
+
+    def test_retry_after_ignored_returns_duplicate(self, monkeypatch):
+        monkeypatch.setenv("TELEGRAM_WEBHOOK_SECRET", "tg-secret")
+        db = FakeDB(
+            {"restaurants": [restaurant()], "external_events": []}
+        )
+        send = AsyncMock()
+        body = {
+            "update_id": 999,
+            "message": {"chat": {"id": 777}, "text": "Oi"},
+        }
+        headers = {"x-telegram-bot-api-secret-token": "tg-secret"}
+        with (
+            patch("router.get_admin_db", return_value=db),
+            patch("router.send_tg_menu_link", send),
+        ):
+            first = router_test_client().post(
+                "/webhook/telegram", json=body, headers=headers
+            )
+            second = router_test_client().post(
+                "/webhook/telegram", json=body, headers=headers
+            )
+
+        assert first.status_code == 200, first.text
+        assert first.json()["status"] == "ignored"
+        assert second.status_code == 200, second.text
+        assert second.json() == {"status": "duplicate"}
+        assert send.await_count == 0
+        event = db.tables["external_events"][0]
+        assert event["status"] == "ignorado"
+        assert event["tentativas"] == 0
+
+    def test_recent_received_event_returns_duplicate_without_reprocessing(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("WHATSAPP_WEBHOOK_SECRET", "wa-secret")
+        body = whatsapp_body(message_id="msg-recent")
+        db = FakeDB(
+            {
+                "restaurants": [restaurant()],
+                "external_events": [
+                    {
+                        "id": "seed-recent",
+                        "provedor": "whatsapp",
+                        "tipo_evento": "message",
+                        "identificador_externo": "msg-recent",
+                        "restaurant_id": None,
+                        "payload": {"old": True},
+                        "status": "recebido",
+                        "mensagem_erro": None,
+                        "tentativas": 0,
+                        "recebido_em": now_iso(1),
+                        "processado_em": None,
+                        "atualizado_em": now_iso(1),
+                    }
+                ],
+            }
+        )
+        send = AsyncMock()
+        with (
+            patch("router.get_admin_db", return_value=db),
+            patch("router.send_wa_menu_link", send),
+        ):
+            response = router_test_client().post(
+                "/webhook/whatsapp",
+                json=body,
+                headers={"x-webhook-secret": "wa-secret"},
+            )
+
+        assert response.status_code == 200, response.text
+        assert response.json() == {"status": "duplicate"}
+        assert send.await_count == 0
+        event = db.tables["external_events"][0]
+        assert event["status"] == "recebido"
+        assert event["tentativas"] == 0
+        assert event["payload"] == {"old": True}
+
+    def test_stale_received_event_is_reprocessed(self, monkeypatch):
+        monkeypatch.setenv("WHATSAPP_WEBHOOK_SECRET", "wa-secret")
+        body = whatsapp_body(message_id="msg-stale", text="novo texto")
+        old_time = now_iso(6)
+        db = FakeDB(
+            {
+                "restaurants": [restaurant()],
+                "external_events": [
+                    {
+                        "id": "seed-stale",
+                        "provedor": "whatsapp",
+                        "tipo_evento": "message",
+                        "identificador_externo": "msg-stale",
+                        "restaurant_id": None,
+                        "payload": {"old": True},
+                        "status": "recebido",
+                        "mensagem_erro": None,
+                        "tentativas": 0,
+                        "recebido_em": old_time,
+                        "processado_em": None,
+                        "atualizado_em": old_time,
+                    }
+                ],
+            }
+        )
+        send = AsyncMock()
+        with (
+            patch("router.get_admin_db", return_value=db),
+            patch("router.send_wa_menu_link", send),
+        ):
+            response = router_test_client().post(
+                "/webhook/whatsapp",
+                json=body,
+                headers={"x-webhook-secret": "wa-secret"},
+            )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "sent"
+        assert send.await_count == 1
+        event = db.tables["external_events"][0]
+        assert event["id"] == "seed-stale"
+        assert event["status"] == "processado"
+        assert event["tentativas"] == 1
+        assert event["mensagem_erro"] is None
+        assert event["payload"] == body
+        assert event["recebido_em"] > old_time
+        assert event["restaurant_id"] == "rest-1"
+
+    def test_repeated_failure_increments_tentativas_each_retry(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.setenv("WHATSAPP_WEBHOOK_SECRET", "wa-secret")
+        caplog.set_level(logging.ERROR)
+        db = FakeDB(
+            {"restaurants": [restaurant()], "external_events": []}
+        )
+        send = AsyncMock(side_effect=RuntimeError("secret internal detail"))
+        body = whatsapp_body(message_id="msg-fail-repeat")
+        responses = []
+        attempts_after = []
+        with (
+            patch("router.get_admin_db", return_value=db),
+            patch("router.send_wa_menu_link", send),
+        ):
+            for _ in range(3):
+                responses.append(
+                    router_test_client().post(
+                        "/webhook/whatsapp",
+                        json=body,
+                        headers={"x-webhook-secret": "wa-secret"},
+                    )
+                )
+                event = db.tables["external_events"][0]
+                attempts_after.append(
+                    (
+                        event["status"],
+                        event["tentativas"],
+                        event["mensagem_erro"],
+                    )
+                )
+
+        for expected_attempts, response in enumerate(responses, start=1):
+            assert response.status_code == 500
+            assert response.json() == {"detail": "Internal server error"}
+            assert "secret internal detail" not in response.text
+        assert attempts_after == [
+            ("erro", 1, "RuntimeError"),
+            ("erro", 2, "RuntimeError"),
+            ("erro", 3, "RuntimeError"),
+        ]
+        assert len(db.tables["external_events"]) == 1
+        assert send.await_count == 3
+        assert "secret internal detail" not in caplog.text
+
+    def test_retry_claim_race_lost_returns_duplicate(self):
+        db = RaceLostDB(
+            {
+                "external_events": [
+                    {
+                        "id": "event-error",
+                        "provedor": "whatsapp",
+                        "tipo_evento": "message",
+                        "identificador_externo": "msg-race",
+                        "restaurant_id": "rest-1",
+                        "payload": {"old": True},
+                        "status": "erro",
+                        "mensagem_erro": "RuntimeError",
+                        "tentativas": 1,
+                        "recebido_em": now_iso(2),
+                        "processado_em": now_iso(2),
+                        "atualizado_em": now_iso(2),
+                    }
+                ]
+            }
+        )
+
+        registration = external_events.register_event(
+            db,
+            provider="whatsapp",
+            event_type="message",
+            external_id="msg-race",
+            payload={"new": True},
+        )
+
+        assert registration.duplicate is True
+        assert registration.available is True
+        assert registration.tentativas == 1
+        row = db.tables["external_events"][0]
+        assert row["status"] == "erro"
+        assert row["tentativas"] == 1
+        assert row["payload"] == {"old": True}
 
 
 class TestIntegrationHealth:
