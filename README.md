@@ -17,6 +17,7 @@ Quando um cliente envia qualquer mensagem no WhatsApp de um restaurante, este se
   - [Com Docker Compose](#com-docker-compose)
 - [Endpoints da API](#endpoints-da-api)
   - [Health Check](#health-check)
+  - [Monitoramento (OC-18)](#monitoramento-oc-18)
   - [WhatsApp Webhook](#whatsapp-webhook)
   - [Criar Pagamento](#criar-pagamento)
   - [Pix via Mercado Pago](#pix-via-mercado-pago)
@@ -134,6 +135,23 @@ cp .env.example .env
 | `MAX_BODY_SIZE_BYTES`         | ❌           | Tamanho máximo do corpo da requisição (padrão: 1048576)                  |
 | `RATE_LIMIT_REQUESTS`         | ❌           | Requisições permitidas por IP na janela do rate limit (padrão: 600)      |
 | `RATE_LIMIT_WINDOW_SECONDS`   | ❌           | Janela do rate limit em segundos (padrão: 60)                            |
+| `MONITORING_ENABLED`          | ❌           | Liga/desliga o monitoramento mínimo (OC-18). Vazio = liga somente se houver canal de alerta configurado; `false` desliga; sem canal válido nada é coletado nem enviado |
+| `MONITORING_INTERVAL_SECONDS` | ❌           | Intervalo do worker de monitoramento em segundos (padrão: 300; mínimo 10) |
+| `MONITORING_CORE_HEALTH_URL`  | ❌           | URL pública opcional de `GET /health` do núcleo para verificação HTTP adicional (sem valor fixo no código) |
+| `MONITORING_EVENT_STALE_MINUTES` | ❌        | Minutos em `recebido` para considerar evento externo preso (padrão: 15)  |
+| `MONITORING_EVENT_ERROR_WINDOW_MINUTES` | ❌ | Janela em minutos para eventos externos em `erro` (padrão: 1440 = 24h) |
+| `MONITORING_SUBSCRIPTION_EXPIRING_DAYS` | ❌ | Dias antes do fim do período para alertar assinatura vencendo (padrão: 3) |
+| `MONITORING_PIX_EXPIRING_MINUTES` | ❌      | Minutos antes da expiração para alertar Pix pendente sem confirmação (padrão: 15) |
+| `MONITORING_HTTP_TIMEOUT_SECONDS` | ❌      | Timeout de HTTP/SMTP do monitoramento em segundos (padrão: 10)           |
+| `MONITORING_ALERT_WEBHOOK_URL` | ❌         | Canal webhook genérico que recebe `POST` JSON com o alerta consolidado; sem URL não há canal webhook |
+| `MONITORING_ALERT_WEBHOOK_TOKEN` | ❌       | Opcional; enviado como `Authorization: Bearer <token>` no webhook de alerta |
+| `MONITORING_ALERT_EMAIL_TO`   | ❌           | Canal e-mail: destinatários separados por vírgula                         |
+| `MONITORING_SMTP_HOST`        | ❌           | Host SMTP do canal e-mail (obrigatório junto de `MONITORING_ALERT_EMAIL_TO` e `MONITORING_SMTP_FROM`) |
+| `MONITORING_SMTP_PORT`        | ❌           | Porta SMTP (padrão: 587)                                                 |
+| `MONITORING_SMTP_USERNAME`    | ❌           | Usuário SMTP, quando exigido pelo servidor                             |
+| `MONITORING_SMTP_PASSWORD`    | ❌           | Senha SMTP obtida do ambiente/cofre; nunca no repositório               |
+| `MONITORING_SMTP_FROM`        | ❌           | Remetente dos alertas por e-mail                                         |
+| `MONITORING_SMTP_STARTTLS`    | ❌           | `true` (padrão) usa STARTTLS; `false` para relay local sem TLS          |
 
 > ⚠️ Pelo menos um provedor de pagamento deve estar configurado.
 
@@ -232,6 +250,41 @@ Eventos externos são registrados pelo núcleo em `public.external_events`
 (migration `20261216120000_create_external_events.sql`, aplicada só após
 aprovação). Se a tabela ainda não existir, o webhook continua processando e
 registra o aviso em log estruturado.
+
+---
+
+### Monitoramento (OC-18)
+
+Monitoramento mínimo do núcleo, rodando em worker de fundo no backend. Fica
+**desligado sem configuração**: sem `MONITORING_ENABLED` (ou com ele `false`) e
+sem um canal de alerta válido (`MONITORING_ALERT_WEBHOOK_URL` ou
+`MONITORING_ALERT_EMAIL_TO` + SMTP), nada é coletado nem enviado. Nenhum
+endereço, token ou chave fica fixo no código. Nesta sprint **não há fiscal**.
+
+Cobertura do ciclo (`monitoring.py`):
+
+- saúde do núcleo: consulta leve ao banco e, se `MONITORING_CORE_HEALTH_URL`
+  estiver definida, `GET` esperando `200` com `{"status":"ok"}`;
+- eventos externos em `erro` (janela configurável) ou presos em `recebido`
+  (mais antigos que `MONITORING_EVENT_STALE_MINUTES`) para Mercado Pago,
+  Stripe, iFood e Meta, lendo `public.external_events` sem expor payload bruto;
+- assinaturas vencendo/vencidas (`trialing`/`active` com
+  `current_period_end` ou `trial_end` dentro da janela) e inadimplentes
+  (`past_due`/`suspended`) em `public.restaurant_subscriptions`;
+- cobranças Pix pendentes/criando expirando sem confirmação em
+  `public.payment_charges` (`expires_at` dentro de
+  `MONITORING_PIX_EXPIRING_MINUTES`).
+
+Os achados são consolidados em um único alerta JSON por ciclo e enviados por
+webhook genérico e/ou e-mail (SMTP), sem segredos e sem payload de evento.
+Falha de um canal não impede o outro e falha do worker não derruba a API. O
+monitoramento somente lê tabelas existentes: **nenhuma migration nova** foi
+escrita ou aplicada pela OC-18.
+
+Documentação operacional (pt-BR):
+
+- [Backup e restauração](docs/backup-e-restauracao.md)
+- [Reversão do go-live](docs/reversao-go-live.md)
 
 ---
 
