@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import unicodedata
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import JSONResponse
@@ -444,4 +445,59 @@ async def onboarding(
         "role": "admin",
         "slug": slug,
         "already_onboarded": False,
+    }
+
+
+class ConsentPayload(BaseModel):
+    """Acceptance of a versioned legal document (OC-19 follow-up).
+
+    The panel kept consent only in the session because the nucleus had no
+    endpoint. Identity always comes from the validated JWT, never from the
+    body, so a user can only record consent for themselves.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_type: Literal["terms", "privacy"]
+    document_version: str = Field(min_length=1, max_length=32, pattern=r"^[A-Za-z0-9._-]+$")
+    source: Literal["register", "onboarding", "panel"] = "panel"
+
+
+@auth_router.post("/consents", status_code=201)
+async def record_consent(
+    payload: ConsentPayload,
+    identity: dict = Depends(require_user),
+):
+    """Record legal consent idempotently per user/document/version.
+
+    Requires migration 20261221120000_create_legal_consents.sql; until it
+    is applied (separate approval) this fails closed with a generic 503
+    instead of pretending the consent was stored.
+    """
+    row = {
+        "user_id": identity["id"],
+        "restaurant_id": identity.get("restaurant_id"),
+        "document_type": payload.document_type,
+        "document_version": payload.document_version,
+        "source": payload.source,
+    }
+    try:
+        result = (
+            get_admin_db()
+            .from_("legal_consents")
+            .upsert(row, on_conflict="user_id,document_type,document_version")
+            .execute()
+        )
+    except Exception as exc:
+        logger.warning("consent record failed error=%s", type(exc).__name__)
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "consent_unavailable", "message": "Consent unavailable"},
+        ) from None
+    rows = getattr(result, "data", None) or []
+    return {
+        "status": "recorded",
+        "document_type": payload.document_type,
+        "document_version": payload.document_version,
+        "accepted_at": rows[0].get("accepted_at") if rows else None,
     }

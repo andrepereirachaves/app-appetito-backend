@@ -135,6 +135,8 @@ cp .env.example .env
 | `MAX_BODY_SIZE_BYTES`         | ❌           | Tamanho máximo do corpo da requisição (padrão: 1048576)                  |
 | `RATE_LIMIT_REQUESTS`         | ❌           | Requisições permitidas por IP na janela do rate limit (padrão: 600)      |
 | `RATE_LIMIT_WINDOW_SECONDS`   | ❌           | Janela do rate limit em segundos (padrão: 60)                            |
+| `RATE_LIMIT_SENSITIVE_REQUESTS` | ❌         | Limite por IP na janela para login/cadastro/reset, pedido, Pix e cupom (padrão: 60) |
+| `TRUST_PROXY_HEADERS`         | ❌           | `true` só atrás de proxy confiável que sobrescreve `X-Forwarded-For`; padrão desligado (header forjável) |
 | `MONITORING_ENABLED`          | ❌           | Liga/desliga o monitoramento mínimo (OC-18). Vazio = liga somente se houver canal de alerta configurado; `false` desliga; sem canal válido nada é coletado nem enviado |
 | `MONITORING_INTERVAL_SECONDS` | ❌           | Intervalo do worker de monitoramento em segundos (padrão: 300; mínimo 10) |
 | `MONITORING_CORE_HEALTH_URL`  | ❌           | URL pública opcional de `GET /health` do núcleo para verificação HTTP adicional (sem valor fixo no código) |

@@ -415,9 +415,11 @@ class CreateOrderRequest(BaseModel):
 
 
 class CouponValidateRequest(BaseModel):
-    code: str
-    restaurant_id: str
-    order_value: float
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(min_length=1, max_length=64)
+    restaurant_id: str = Field(min_length=1, max_length=64)
+    order_value: float = Field(ge=0, le=1_000_000)
 
 
 
@@ -1374,6 +1376,7 @@ async def ifood_status(authorization: str | None = Header(default=None)):
     return {
         "connection": connection,
         "polling_enabled": os.environ.get("IFOOD_POLLING_ENABLED", "false").lower() in {"1", "true", "yes", "on"},
+        "merchant_id": settings.data[0].get("merchant_id") if configured else None,
         "order_mode": settings.data[0].get("order_mode") if configured else None,
         "last_event": last_event,
         "last_error": info.get("ultimo_erro"),
@@ -2047,28 +2050,45 @@ async def validate_coupon(payload: CouponValidateRequest):
     db = get_admin_db()
     resp = (
         db.from_("coupons")
-        .select("*")
+        .select(
+            "code, active, expires_at, max_uses, current_uses, "
+            "min_order_value, discount_type, discount_value"
+        )
         .eq("restaurant_id", payload.restaurant_id)
-        .eq("code", payload.code.upper())
+        .eq("code", payload.code.strip().upper())
         .is_("deleted_at", "null")
+        .limit(1)
         .execute()
     )
 
-    if not resp.data:
-        raise HTTPException(status_code=404, detail="Coupon not found")
-
-    coupon = resp.data[0]
-
-    if not coupon.get("active"):
-        raise HTTPException(status_code=400, detail="Coupon is inactive")
+    # One generic answer for missing/inactive/expired/exhausted coupons so
+    # this public route cannot be used to probe which codes exist.
+    coupon = resp.data[0] if resp.data else None
+    if not coupon or not coupon.get("active"):
+        raise HTTPException(status_code=400, detail="Invalid coupon")
 
     if coupon.get("expires_at"):
-        expires = datetime.fromisoformat(coupon["expires_at"].replace("Z", "+00:00"))
+        try:
+            expires = datetime.fromisoformat(
+                str(coupon["expires_at"]).replace("Z", "+00:00")
+            )
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid coupon") from None
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=UTC)
         if expires < datetime.now(UTC):
-            raise HTTPException(status_code=400, detail="Coupon has expired")
+            raise HTTPException(status_code=400, detail="Invalid coupon")
 
-    if coupon.get("max_uses") and coupon.get("current_uses", 0) >= coupon["max_uses"]:
-        raise HTTPException(status_code=400, detail="Coupon usage limit reached")
+    if coupon.get("max_uses") and (coupon.get("current_uses") or 0) >= coupon["max_uses"]:
+        raise HTTPException(status_code=400, detail="Invalid coupon")
+
+    discount_value = _decimal_money(coupon.get("discount_value"))
+    if discount_value is None or discount_value < 0:
+        raise HTTPException(status_code=400, detail="Invalid coupon")
+    if coupon.get("discount_type") == "percentage" and discount_value > 100:
+        raise HTTPException(status_code=400, detail="Invalid coupon")
+    if coupon.get("discount_type") not in {"percentage", "fixed"}:
+        raise HTTPException(status_code=400, detail="Invalid coupon")
 
     if coupon.get("min_order_value") and payload.order_value < coupon["min_order_value"]:
         raise HTTPException(
@@ -2077,16 +2097,16 @@ async def validate_coupon(payload: CouponValidateRequest):
         )
 
     discount_amount = (
-        (payload.order_value * coupon["discount_value"] / 100)
+        (payload.order_value * float(discount_value) / 100)
         if coupon["discount_type"] == "percentage"
-        else min(coupon["discount_value"], payload.order_value)
+        else min(float(discount_value), payload.order_value)
     )
 
     return {
         "valid": True,
         "coupon_code": coupon["code"],
         "discount_type": coupon["discount_type"],
-        "discount_value": coupon["discount_value"],
+        "discount_value": float(discount_value),
         "discount_amount": round(discount_amount, 2),
         "final_value": round(payload.order_value - discount_amount, 2),
     }
