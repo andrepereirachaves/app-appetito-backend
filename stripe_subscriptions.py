@@ -1,7 +1,19 @@
-"""Recurring SaaS billing through Stripe Checkout and the Stripe Billing API.
+"""Assinatura SaaS só pelo Stripe (decisão de André, 22/12/2026).
 
-Stripe-specific calls stay behind ``StripeSubscriptionProvider``. Plan labels,
-amounts, currencies, and Stripe Price IDs are deployment configuration.
+Cartão/boleto: assinatura recorrente automática (Stripe Billing).
+Pix: conta Stripe brasileira aceita Pix só em pagamento único — Pix
+Automático recorrente não está disponível para contas BR (suporte
+oficial do Stripe, "Accepted payment methods in Brazil": Pix,
+"Recurring payments not supported"). Por isso o Pix da assinatura é
+cobrança mensal avulsa: Checkout Pix de pagamento único a cada ciclo,
+confirmação por webhook, período renovado e tolerância antes de
+suspender. Não é débito automático e nada aqui promete isso.
+Se um dia o Pix Automático abrir para a conta, basta ligar
+STRIPE_PIX_AUTOMATICO_ENABLED=true: o checkout de assinatura passa a
+oferecer Pix com mandate_options (docs.stripe.com/billing/subscriptions/pix).
+
+Pix de pedidos do cardápio continua Mercado Pago (pix_payments.py);
+este módulo é só a assinatura do restaurante com o Appetito.
 """
 from __future__ import annotations
 
@@ -76,6 +88,68 @@ def trial_days() -> int:
 
 def grace_days() -> int:
     return _positive_env_int("STRIPE_SUBSCRIPTION_GRACE_DAYS", 7)
+
+
+def pix_period_days() -> int:
+    """Dias de acesso que cada Pix mensal avulso compra (padrão 30)."""
+    value = _positive_env_int("STRIPE_PIX_PERIOD_DAYS", 30)
+    return value if value > 0 else 30
+
+
+def pix_automatico_enabled() -> bool:
+    return os.environ.get("STRIPE_PIX_AUTOMATICO_ENABLED", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def subscription_payment_methods() -> list[str]:
+    """Métodos do checkout RECORRENTE. Pix só entra com Pix Automático
+    ligado explicitamente; numa conta BR ele falharia na recorrência."""
+    raw = os.environ.get("STRIPE_SUBSCRIPTION_PAYMENT_METHODS", "card,boleto")
+    methods = [m.strip().lower() for m in raw.split(",") if m.strip()]
+    allowed = {"card", "boleto", "pix"}
+    methods = [m for m in methods if m in allowed]
+    if "pix" in methods and not pix_automatico_enabled():
+        logger.warning(
+            "pix removido do checkout recorrente: Pix Automático não "
+            "disponível para conta BR; use o Pix mensal avulso"
+        )
+        methods.remove("pix")
+    return methods or ["card"]
+
+
+def _parse_dt(value) -> datetime | None:
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=UTC)
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def access_blocked(status, *, past_due_since=None, current_period_end=None,
+                   now: datetime | None = None) -> bool:
+    """S8: suspenso/cancelado não usa; inadimplente só dentro da
+    tolerância. Sem assinatura (pending/None) não bloqueia: onboarding
+    e fundadores ainda sem checkout não podem travar."""
+    now = now or _utc_now()
+    status = str(status or "").strip().lower()
+    if status in {"suspended", "canceled"}:
+        return True
+    if status == "past_due":
+        since = _parse_dt(past_due_since)
+        return bool(since and now > since + timedelta(days=grace_days()))
+    if status in {"active", "trialing"}:
+        # Pix avulso vencido além da tolerância bloqueia mesmo se o
+        # worker de suspensão ainda não rodou. Assinatura recorrente
+        # Stripe tem current_period_end futuro enquanto paga; o
+        # past_due dela chega por invoice.payment_failed.
+        end = _parse_dt(current_period_end)
+        return bool(end and now > end + timedelta(days=grace_days()))
+    return False
 
 
 def _utc_now() -> datetime:
@@ -186,14 +260,19 @@ def create_checkout(
     if not plan or not plan["active"]:
         raise SubscriptionError("plan_unavailable")
     current = _restaurant_subscription(db, restaurant_id)
-    if current and current.get("status") in {"trialing", "active", "past_due", "suspended"}:
+    if current and current.get("status") in {"trialing", "active"}:
         raise SubscriptionError("subscription_already_exists")
+    # past_due/suspended/canceled: checkout novo é o caminho de
+    # reativação (ex.: mandato Pix revogado, cartão trocado).
     if not _stripe_api_key():
         raise SubscriptionError("stripe_not_configured")
     provider.validate_plan_price(plan)
     days = trial_days()
+    methods = subscription_payment_methods()
     params = {
         "mode": "subscription",
+        "payment_method_types": methods,
+        "locale": "pt-BR",
         "line_items": [{"price": plan["stripe_price_id"], "quantity": 1}],
         "client_reference_id": restaurant_id,
         "metadata": {"restaurant_id": restaurant_id, "plan_code": plan_code},
@@ -204,6 +283,20 @@ def create_checkout(
         "success_url": f"{app_domain.rstrip('/')}/admin/assinatura?checkout=success",
         "cancel_url": f"{app_domain.rstrip('/')}/admin/assinatura?checkout=cancelled",
     }
+    if "pix" in methods:
+        # Pix Automático (só quando habilitado para a conta): mandato
+        # mensal autorizado no app do banco, pré-débito de 3 dias.
+        params["payment_method_options"] = {
+            "pix": {
+                "mandate_options": {
+                    "amount": plan["amount_cents"],
+                    "amount_type": "maximum",
+                    "currency": "brl",
+                    "payment_schedule": "monthly",
+                    "reference": f"Appetito {plan['name']}"[:80],
+                }
+            }
+        }
     if email:
         params["customer_email"] = email
     idem = "appetito-subscription-checkout-" + hashlib.sha256(
@@ -216,6 +309,74 @@ def create_checkout(
     except Exception:
         raise SubscriptionError("stripe_checkout_failed") from None
     return {"checkout_url": _get(session, "url"), "session_id": _get(session, "id")}
+
+
+def create_pix_checkout(
+    db,
+    provider: StripeSubscriptionProvider,
+    *,
+    restaurant_id: str,
+    email: str | None,
+    plan_code: str,
+    app_domain: str,
+) -> dict:
+    """Pix mensal avulso da assinatura (conta BR: sem Pix Automático).
+
+    Checkout de pagamento único, só Pix, valor do plano vindo da
+    configuração do servidor. O acesso só renova no webhook pago
+    (checkout.session.completed/async_payment_succeeded), nunca no
+    retorno do navegador. Link do Checkout expira em no máximo 24h;
+    vencido, o painel gera outro chamando este endpoint de novo.
+    """
+    plans = plan_catalog()
+    plan = plans.get(plan_code)
+    if not plan or not plan["active"]:
+        raise SubscriptionError("plan_unavailable")
+    if not _stripe_api_key():
+        raise SubscriptionError("stripe_not_configured")
+    metadata = {
+        "restaurant_id": restaurant_id,
+        "plan_code": plan_code,
+        "purpose": "subscription_pix",
+    }
+    params = {
+        "mode": "payment",
+        "payment_method_types": ["pix"],
+        "locale": "pt-BR",
+        "client_reference_id": restaurant_id,
+        "metadata": metadata,
+        "payment_intent_data": {"metadata": metadata},
+        "line_items": [{
+            "quantity": 1,
+            "price_data": {
+                "currency": "brl",
+                "unit_amount": plan["amount_cents"],
+                "product_data": {
+                    "name": f"Appetito {plan['name']} — 1 mês (Pix)",
+                },
+            },
+        }],
+        "success_url": f"{app_domain.rstrip('/')}/admin/assinatura?checkout=success",
+        "cancel_url": f"{app_domain.rstrip('/')}/admin/assinatura?checkout=cancelled",
+    }
+    if email:
+        params["customer_email"] = email
+    idem = "appetito-subscription-pix-" + hashlib.sha256(
+        f"{restaurant_id}:{plan_code}:{int(time.time() // 300)}".encode()
+    ).hexdigest()
+    try:
+        session = provider.create_checkout_session(params=params, idempotency_key=idem)
+    except SubscriptionError:
+        raise
+    except Exception:
+        raise SubscriptionError("stripe_checkout_failed") from None
+    return {
+        "checkout_url": _get(session, "url"),
+        "session_id": _get(session, "id"),
+        "payment_method": "pix",
+        "recurring": False,
+        "period_days": pix_period_days(),
+    }
 
 
 def change_plan(
@@ -436,6 +597,50 @@ def process_webhook(db, event: dict, registration) -> str:
     obj = _get(data, "object", {}) or {}
     event_id = str(_get(event, "id", ""))
     try:
+        metadata = _get(obj, "metadata", {}) or {}
+        if (
+            event_type in {
+                "checkout.session.completed",
+                "checkout.session.async_payment_succeeded",
+                "checkout.session.async_payment_failed",
+            }
+            and _get(metadata, "purpose") == "subscription_pix"
+        ):
+            return _process_pix_checkout_event(db, event_type, obj, registration)
+
+        if event_type == "mandate.updated":
+            # Pix Automático revogado no app do banco: inadimplente com
+            # tolerância; reativação é checkout novo (novo mandato).
+            status_value = str(_get(obj, "status", "") or "").lower()
+            if status_value in {"active", "pending"}:
+                mark_processed(db, registration)
+                return "processed"
+            payment_method = _get(obj, "payment_method")
+            current = None
+            if payment_method:
+                rows = getattr(
+                    db.from_(SUBSCRIPTIONS_TABLE).select("*")
+                    .eq("stripe_customer_id", str(_get(obj, "customer") or ""))
+                    .limit(1).execute(), "data", None,
+                ) or []
+                current = rows[0] if rows else None
+            if not current:
+                mark_ignored(db, registration, reason="mandate_restaurant_unlinked")
+                return "ignored"
+            restaurant_id = str(current["restaurant_id"])
+            now = _utc_now().isoformat()
+            db.from_(SUBSCRIPTIONS_TABLE).update({
+                "status": "past_due",
+                "past_due_since": current.get("past_due_since") or now,
+                "updated_at": now,
+            }).eq("restaurant_id", restaurant_id).execute()
+            db.from_("restaurants").update({
+                "subscription_status": "past_due",
+                "subscription_past_due_since": current.get("past_due_since") or now,
+            }).eq("id", restaurant_id).execute()
+            mark_processed(db, registration, restaurant_id=restaurant_id)
+            return "processed"
+
         if event_type == "checkout.session.completed":
             if _get(obj, "mode") != "subscription":
                 return "not_subscription"
@@ -462,6 +667,17 @@ def process_webhook(db, event: dict, registration) -> str:
             )
             if not restaurant_id:
                 mark_ignored(db, registration, reason="subscription_restaurant_unlinked")
+                return "ignored"
+            if (
+                current
+                and current.get("stripe_subscription_id")
+                and str(current["stripe_subscription_id"]) != subscription_id
+                and current.get("status") in {"active", "trialing"}
+            ):
+                # Evento de assinatura antiga após reativação com
+                # checkout novo: não derruba a assinatura vigente.
+                mark_ignored(db, registration, restaurant_id=restaurant_id,
+                             reason="superseded_subscription")
                 return "ignored"
             status = "canceled" if event_type == "customer.subscription.deleted" else None
             row = _write_subscription(db, restaurant_id=restaurant_id, obj=obj,
@@ -571,9 +787,121 @@ def process_webhook(db, event: dict, registration) -> str:
         return "error"
 
 
+def _process_pix_checkout_event(db, event_type: str, obj: dict, registration) -> str:
+    """Pix mensal avulso: só ativa/renova com pagamento confirmado e
+    valor/moeda conferidos contra o plano configurado no servidor."""
+    metadata = _get(obj, "metadata", {}) or {}
+    restaurant_id = str(
+        _get(metadata, "restaurant_id") or _get(obj, "client_reference_id") or ""
+    )
+    plan_code = str(_get(metadata, "plan_code") or "")
+    plan = plan_catalog().get(plan_code)
+    session_id = str(_get(obj, "id") or "")
+    if not restaurant_id or not session_id:
+        mark_ignored(db, registration, reason="subscription_pix_unlinked")
+        return "ignored"
+    if event_type == "checkout.session.async_payment_failed":
+        mark_processed(db, registration, restaurant_id=restaurant_id)
+        return "processed"
+    if _get(obj, "payment_status") != "paid":
+        # Checkout concluído sem pagamento (Pix ainda não pago): nada
+        # ativa; async_payment_succeeded confirma depois.
+        mark_processed(db, registration, restaurant_id=restaurant_id)
+        return "processed"
+    amount_total = int(_get(obj, "amount_total", 0) or 0)
+    currency = str(_get(obj, "currency", "") or "").lower()
+    if not plan or currency != "brl" or amount_total != int(plan["amount_cents"]):
+        db.from_(INVOICES_TABLE).upsert({
+            "stripe_invoice_id": session_id,
+            "restaurant_id": restaurant_id,
+            "stripe_subscription_id": None,
+            "amount_due": amount_total,
+            "amount_paid": amount_total,
+            "currency": currency,
+            "status": "unverified",
+            "billing_reason": "pix_one_time",
+            "updated_at": _utc_now().isoformat(),
+        }, on_conflict="stripe_invoice_id").execute()
+        mark_ignored(db, registration, restaurant_id=restaurant_id,
+                     reason="pix_amount_or_currency_mismatch")
+        return "ignored"
+
+    current = _restaurant_subscription(db, restaurant_id)
+    now = _utc_now()
+    period_start = now
+    current_end = _parse_dt((current or {}).get("current_period_end"))
+    if (
+        current
+        and current.get("status") in {"active", "trialing", "past_due"}
+        and current_end
+        and current_end > now
+    ):
+        # Pagou adiantado: empilha a partir do fim do período vigente.
+        period_start = current_end
+    period_end = period_start + timedelta(days=pix_period_days())
+    db.from_(INVOICES_TABLE).upsert({
+        "stripe_invoice_id": session_id,
+        "restaurant_id": restaurant_id,
+        "stripe_subscription_id": None,
+        "amount_due": amount_total,
+        "amount_paid": amount_total,
+        "currency": currency,
+        "status": "paid",
+        "billing_reason": "pix_one_time",
+        "paid_at": now.isoformat(),
+        "period_start": period_start.isoformat(),
+        "period_end": period_end.isoformat(),
+        "updated_at": now.isoformat(),
+    }, on_conflict="stripe_invoice_id").execute()
+    db.from_(SUBSCRIPTIONS_TABLE).upsert({
+        "restaurant_id": restaurant_id,
+        "stripe_customer_id": _get(obj, "customer") or (current or {}).get("stripe_customer_id"),
+        "stripe_subscription_id": (current or {}).get("stripe_subscription_id"),
+        "plan_code": plan_code,
+        "status": "active",
+        "stripe_status": "pix_one_time",
+        "current_period_start": period_start.isoformat(),
+        "current_period_end": period_end.isoformat(),
+        "past_due_since": None,
+        "cancel_at_period_end": False,
+        "updated_at": now.isoformat(),
+    }, on_conflict="restaurant_id").execute()
+    db.from_("restaurants").update({
+        "subscription_status": "active",
+        "subscription_plan_code": plan_code,
+        "subscription_past_due_since": None,
+    }).eq("id", restaurant_id).execute()
+    mark_processed(db, registration, restaurant_id=restaurant_id)
+    return "processed"
+
+
 def suspend_past_due_subscriptions(db, *, now: datetime | None = None) -> int:
-    """Suspend restaurants only after the configured payment grace interval."""
+    """Suspend restaurants only after the configured payment grace interval.
+
+    Pix mensal avulso (sem stripe_subscription_id) vencido vira
+    past_due a partir do fim do período pago; depois da tolerância,
+    suspended — e access_blocked() barra catálogo/pedidos (S8).
+    """
     now = now or _utc_now()
+    expired = (db.from_(SUBSCRIPTIONS_TABLE)
+               .select("restaurant_id, status, current_period_end, stripe_subscription_id")
+               .eq("status", "active")
+               .lt("current_period_end", now.isoformat()).execute())
+    for row in getattr(expired, "data", None) or []:
+        if row.get("stripe_subscription_id"):
+            continue  # recorrente Stripe: quem manda é a fatura
+        restaurant_id = row.get("restaurant_id")
+        if not restaurant_id:
+            continue
+        db.from_(SUBSCRIPTIONS_TABLE).update({
+            "status": "past_due",
+            "past_due_since": row.get("current_period_end"),
+            "updated_at": now.isoformat(),
+        }).eq("restaurant_id", restaurant_id).eq("status", "active").execute()
+        db.from_("restaurants").update({
+            "subscription_status": "past_due",
+            "subscription_past_due_since": row.get("current_period_end"),
+        }).eq("id", restaurant_id).execute()
     cutoff = (now - timedelta(days=grace_days())).isoformat()
     response = (db.from_(SUBSCRIPTIONS_TABLE).select("restaurant_id, past_due_since, status")
                 .eq("status", "past_due").lt("past_due_since", cutoff).execute())

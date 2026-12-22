@@ -14,7 +14,7 @@ from typing import Literal
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from auth_router import require_user
 from database import get_admin_db
@@ -48,11 +48,15 @@ from payments import create_mercadopago_payment, create_stripe_checkout_session
 from stripe_subscriptions import (
     StripeSubscriptionProvider,
     SubscriptionError,
+    access_blocked as subscription_access_blocked,
     cancel_subscription as cancel_saas_subscription,
     change_plan as change_saas_plan,
     create_checkout as create_subscription_checkout,
+    create_pix_checkout as create_subscription_pix_checkout,
+    pix_automatico_enabled,
     plan_catalog as stripe_subscription_plans,
     process_webhook as process_subscription_webhook,
+    subscription_payment_methods,
 )
 import pix_payments
 from pix_payments import PixPaymentError
@@ -297,6 +301,10 @@ class AbandonedCartRequest(BaseModel):
 class SubscriptionCheckoutRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     plan_code: str = Field(..., min_length=1, max_length=80)
+    # card/boleto = recorrente automático; pix = mensal avulso (conta
+    # BR não tem Pix Automático recorrente). Padrão mantém o fluxo
+    # antigo do painel.
+    payment_method: Literal["card", "boleto", "pix"] = "card"
 
 
 class SubscriptionPlanChangeRequest(BaseModel):
@@ -369,6 +377,11 @@ class OrderItemSchema(BaseModel):
     total_price: float | None = None
     notes: str | None = Field(default=None, max_length=500)
     options: dict | None = None
+    # Tamanho: o cardápio nem sempre manda; quando manda, pode vir em
+    # qualquer um destes formatos. Preço sempre do catálogo.
+    size_id: str | None = Field(default=None, max_length=100)
+    selected_size_id: str | None = Field(default=None, max_length=100)
+    size: dict | None = None
 
 
 class CreateOrderRequest(BaseModel):
@@ -378,21 +391,53 @@ class CreateOrderRequest(BaseModel):
     customer_cpf: str | None = Field(default=None, max_length=20)
     type: Literal["delivery", "pickup", "dine_in"]
     table_id: str | None = Field(default=None, max_length=100)
-    payment_method: (
-        Literal[
-            "pix",
-            "credit",
-            "debit",
-            "cash",
-            "card",
-            "delivery_cash",
-            "delivery_card",
-            "stripe",
-            "mercadopago",
-            "online",
-        ]
-        | None
-    ) = None
+    payment_method: str | None = Field(default=None, max_length=40)
+
+    @field_validator("payment_method", mode="before")
+    @classmethod
+    def _normalize_payment_method(cls, value):
+        # O cardápio envia "money" para dinheiro (BDD: núcleo rejeitava
+        # com 422). Aliases pt/en normalizam para o valor canônico.
+        if value is None:
+            return None
+        normalized = str(value).strip().lower()
+        aliases = {
+            "money": "cash",
+            "dinheiro": "cash",
+            "cash_on_delivery": "delivery_cash",
+            "credit_card": "credit",
+            "debit_card": "debit",
+            "cartao": "card",
+            "cartão": "card",
+        }
+        normalized = aliases.get(normalized, normalized)
+        allowed = {
+            "pix", "credit", "debit", "cash", "card", "delivery_cash",
+            "delivery_card", "stripe", "mercadopago", "online",
+        }
+        if normalized not in allowed:
+            raise ValueError("invalid payment_method")
+        return normalized
+
+    @field_validator("customer_phone", mode="before")
+    @classmethod
+    def _normalize_customer_phone(cls, value):
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        digits = re.sub(r"\D", "", str(value))
+        if digits.startswith("55") and len(digits) in {12, 13}:
+            digits = digits[2:]
+        if len(digits) not in {10, 11} or digits[0] == "0":
+            raise ValueError("invalid customer_phone")
+        return digits
+
+    @field_validator("customer_name", mode="before")
+    @classmethod
+    def _normalize_customer_name(cls, value):
+        if value is None:
+            return None
+        cleaned = " ".join(str(value).split())
+        return cleaned or None
     notes: str | None = Field(default=None, max_length=1000)
     order_source: Literal[
         "website",
@@ -412,6 +457,35 @@ class CreateOrderRequest(BaseModel):
     delivery_fee: float | None = None
     discount_amount: float | None = None
     coupon_code: str | None = Field(default=None, max_length=50)
+    # Endereço de entrega e troco: coletados no checkout do cardápio e
+    # antes descartados pelo núcleo (BDD crítico 6).
+    delivery_address: str | None = Field(default=None, max_length=300)
+    delivery_number: str | None = Field(default=None, max_length=30)
+    delivery_complement: str | None = Field(default=None, max_length=120)
+    delivery_neighborhood: str | None = Field(default=None, max_length=120)
+    delivery_city: str | None = Field(default=None, max_length=120)
+    delivery_state: str | None = Field(default=None, max_length=2)
+    delivery_zip_code: str | None = Field(default=None, max_length=12)
+    delivery_zipcode: str | None = Field(default=None, max_length=12)
+    change_for: float | None = Field(default=None, ge=0, le=100_000)
+
+    @model_validator(mode="after")
+    def _checkout_requirements(self):
+        # BDD: nome/telefone/endereço vazios furavam a validação.
+        if self.type in {"delivery", "pickup"}:
+            if not self.customer_name:
+                raise ValueError("customer_name is required")
+            if not self.customer_phone:
+                raise ValueError("customer_phone is required")
+            if not self.payment_method:
+                raise ValueError("payment_method is required")
+        if self.type == "delivery" and not (self.delivery_address or "").strip():
+            raise ValueError("delivery_address is required")
+        if self.change_for is not None and self.payment_method not in {
+            "cash", "delivery_cash",
+        }:
+            raise ValueError("change_for only for cash payments")
+        return self
 
 
 class CouponValidateRequest(BaseModel):
@@ -473,8 +547,15 @@ def _extract_option_selection(options) -> tuple[dict[str, int], str | None]:
         "size_id",
         "menu_item_size_id",
     }
-    if set(options) - allowed_keys:
-        raise ValueError("invalid options")
+    extra_keys = set(options) - allowed_keys
+    if extra_keys:
+        # Formato real do cardápio: {group_id: [opção, ...]} — as
+        # chaves são ids de grupo e os valores listas de opções (BDD
+        # crítico 5: acompanhamentos quebravam o pedido). Só aceita
+        # se todo valor extra for lista; preço continua do catálogo e
+        # grupo/opção são conferidos contra o produto mais abaixo.
+        if not all(isinstance(options[key], list) for key in extra_keys):
+            raise ValueError("invalid options")
 
     size_id = options.get("size_id") or options.get("menu_item_size_id")
     if size_id is not None and (
@@ -539,6 +620,8 @@ def _extract_option_selection(options) -> tuple[dict[str, int], str | None]:
     ):
         if key in options:
             walk(options[key])
+    for key in extra_keys:
+        walk(options[key])
 
     return quantities, size_id
 
@@ -1616,16 +1699,19 @@ async def create_order(payload: CreateOrderRequest):
     from the restaurant catalog. Client-sent prices, subtotal, delivery fee
     and discount are ignored. Products, options, size, table and coupon are
     all checked against the restaurant resolved by slug before any write.
-    Coupon usage is validated here but current_uses is not incremented:
-    without an RPC/transaction that increment cannot be atomic, so consuming
-    the coupon stays a documented limitation for the transaction item.
+    Coupon usage is consumed after the order and its items exist, with
+    an optimistic compare-and-swap on current_uses so the use limit
+    cannot be exceeded by concurrent orders (BDD S4).
     """
     db = get_admin_db()
 
     try:
         rest_resp = (
             db.from_("restaurants")
-            .select("id, name, slug, config_json, active")
+            .select(
+                "id, name, slug, config_json, active, subscription_status, "
+                "subscription_past_due_since"
+            )
             .eq("slug", payload.restaurant_slug)
             .eq("active", True)
             .is_("deleted_at", "null")
@@ -1637,6 +1723,15 @@ async def create_order(payload: CreateOrderRequest):
 
         restaurant = rest_resp.data[0]
         restaurant_id = restaurant["id"]
+        if subscription_access_blocked(
+            restaurant.get("subscription_status"),
+            past_due_since=restaurant.get("subscription_past_due_since"),
+        ):
+            # S8: suspenso/inadimplente além da tolerância não recebe
+            # pedido novo. Login e assinatura seguem abertos p/ pagar.
+            raise HTTPException(
+                status_code=402, detail="Restaurant subscription suspended"
+            )
         cfg = _restaurant_config(restaurant)
 
         # --- Products: only this restaurant's active catalog counts. ---
@@ -1685,6 +1780,17 @@ async def create_order(payload: CreateOrderRequest):
                 option_quantities, size_id = _extract_option_selection(item.options)
             except ValueError:
                 raise HTTPException(status_code=400, detail="Invalid item options")
+            if not size_id:
+                size_id = item.size_id or item.selected_size_id
+                if not size_id and isinstance(item.size, dict):
+                    candidate = item.size.get("id") or item.size.get("size_id")
+                    size_id = candidate if isinstance(candidate, str) else None
+                if size_id is not None and (
+                    not isinstance(size_id, str)
+                    or not size_id.strip()
+                    or len(size_id) > 100
+                ):
+                    raise HTTPException(status_code=400, detail="Invalid item options")
             selections.append((option_quantities, size_id))
             if size_id:
                 size_ids.append(size_id)
@@ -1800,6 +1906,7 @@ async def create_order(payload: CreateOrderRequest):
 
         # --- Coupon is validated and priced on the server. ---
         discount = Decimal("0.00")
+        coupon_row = None
         coupon_code = (payload.coupon_code or "").strip().upper() or None
         if coupon_code:
             coupon_resp = (
@@ -1815,6 +1922,7 @@ async def create_order(payload: CreateOrderRequest):
                 .execute()
             )
             coupon = coupon_resp.data[0] if coupon_resp.data else None
+            coupon_row = coupon
             if not coupon or not coupon.get("active"):
                 raise HTTPException(status_code=400, detail="Invalid coupon")
             if coupon.get("expires_at"):
@@ -1867,6 +1975,12 @@ async def create_order(payload: CreateOrderRequest):
         )
         if total < 0:
             total = Decimal("0.00")
+        if payload.change_for is not None and Decimal(
+            str(payload.change_for)
+        ) < total:
+            raise HTTPException(
+                status_code=400, detail="change_for below order total"
+            )
 
         # --- Writes start only after every validation above passed. ---
         customer_id = None
@@ -1894,6 +2008,10 @@ async def create_order(payload: CreateOrderRequest):
             notes_parts.append(f"Cliente: {payload.customer_name}")
         if payload.customer_phone:
             notes_parts.append(f"Tel: {payload.customer_phone}")
+        if payload.change_for is not None:
+            notes_parts.append(
+                f"Troco para: R$ {Decimal(str(payload.change_for)):.2f}"
+            )
         if payload.notes:
             notes_parts.append(payload.notes)
         notes = " | ".join(notes_parts) if notes_parts else None
@@ -1918,8 +2036,36 @@ async def create_order(payload: CreateOrderRequest):
             order_data["customer_id"] = customer_id
         if payload.table_id:
             order_data["table_id"] = payload.table_id
+        if payload.type == "delivery":
+            order_data["delivery_address"] = payload.delivery_address
+            if payload.delivery_number:
+                order_data["delivery_number"] = payload.delivery_number
+            if payload.delivery_complement:
+                order_data["delivery_complement"] = payload.delivery_complement
+            if payload.delivery_neighborhood:
+                order_data["delivery_neighborhood"] = payload.delivery_neighborhood
+            if payload.delivery_city:
+                order_data["delivery_city"] = payload.delivery_city
+            if payload.delivery_state:
+                order_data["delivery_state"] = payload.delivery_state.upper()
+            zipcode = payload.delivery_zipcode or payload.delivery_zip_code
+            if zipcode:
+                order_data["delivery_zipcode"] = re.sub(r"\D", "", zipcode)
+        if payload.change_for is not None:
+            order_data["change_for"] = _money_float(
+                Decimal(str(payload.change_for))
+            )
 
-        order_resp = db.from_("orders").insert(order_data).execute()
+        try:
+            order_resp = db.from_("orders").insert(order_data).execute()
+        except Exception as exc:
+            # Coluna change_for entra por migration própria; enquanto
+            # ela não é aplicada, o troco segue nas notas e o pedido
+            # de dinheiro não quebra. Só esse erro é tolerado.
+            if "change_for" not in order_data or "change_for" not in str(exc):
+                raise
+            order_data.pop("change_for", None)
+            order_resp = db.from_("orders").insert(order_data).execute()
         if not order_resp.data:
             raise HTTPException(status_code=500, detail="Failed to create order")
 
@@ -1939,6 +2085,31 @@ async def create_order(payload: CreateOrderRequest):
             except Exception:
                 pass
             raise
+
+        if coupon_row is not None:
+            # Consome o uso com CAS: só incrementa se current_uses
+            # ainda é o valor lido. Corrida/exaustão apaga o pedido e
+            # devolve o mesmo erro genérico de cupom inválido.
+            current_uses = coupon_row.get("current_uses") or 0
+            consumed = (
+                db.from_("coupons")
+                .update({"current_uses": current_uses + 1})
+                .eq("id", coupon_row.get("id"))
+                .eq("restaurant_id", restaurant_id)
+                .eq("current_uses", current_uses)
+                .execute()
+            )
+            if not (getattr(consumed, "data", None) or []):
+                try:
+                    db.from_("order_items").delete().eq(
+                        "order_id", order_id
+                    ).execute()
+                    db.from_("orders").delete().eq("id", order_id).eq(
+                        "restaurant_id", restaurant_id
+                    ).execute()
+                except Exception:
+                    pass
+                raise HTTPException(status_code=400, detail="Invalid coupon")
 
         if payload.table_id:
             try:
@@ -2091,10 +2262,8 @@ async def validate_coupon(payload: CouponValidateRequest):
         raise HTTPException(status_code=400, detail="Invalid coupon")
 
     if coupon.get("min_order_value") and payload.order_value < coupon["min_order_value"]:
-        raise HTTPException(
-            status_code=400,
-            detail=f'Minimum order value of R$ {coupon["min_order_value"]:.2f} not met',
-        )
+        # Genérico: não vaza existência nem valor mínimo do cupom.
+        raise HTTPException(status_code=400, detail="Invalid coupon")
 
     discount_amount = (
         (payload.order_value * float(discount_value) / 100)
@@ -2124,7 +2293,10 @@ async def get_public_catalog(slug: str):
 
     rest_resp = (
         db.from_("restaurants")
-        .select("id, name, slug, config_json")
+        .select(
+            "id, name, slug, config_json, subscription_status, "
+            "subscription_past_due_since"
+        )
         .eq("slug", slug)
         .eq("active", True)
         .is_("deleted_at", "null")
@@ -2136,6 +2308,15 @@ async def get_public_catalog(slug: str):
 
     restaurant = rest_resp.data[0]
     restaurant_id = restaurant["id"]
+    if subscription_access_blocked(
+        restaurant.get("subscription_status"),
+        past_due_since=restaurant.get("subscription_past_due_since"),
+    ):
+        raise HTTPException(
+            status_code=402, detail="Restaurant subscription suspended"
+        )
+    restaurant.pop("subscription_status", None)
+    restaurant.pop("subscription_past_due_since", None)
 
     cfg = restaurant.get("config_json") or {}
 
@@ -2254,7 +2435,7 @@ async def get_public_catalog(slug: str):
 
 
 @router.post("/payments/create")
-async def create_payment(payload: PaymentRequest):
+async def create_payment(payload: PaymentRequest, request: Request):
     """Create a payment for a stored order, priced by the server.
 
     The client only chooses the provider and identifies the order. The
@@ -2263,6 +2444,9 @@ async def create_payment(payload: PaymentRequest):
     payments-table schema to record the attempt safely, so the attempt is
     bound to the order through provider metadata/external_reference.
     """
+    # Mesmo token de acompanhamento do Pix: sem ele, ninguém cria
+    # checkout para pedido alheio só com o id (BDD S5).
+    _require_order_tracking_token(payload.order_id, request)
     db = get_admin_db()
     order = _fetch_order(db, payload.order_id)
     if not order:
@@ -2472,7 +2656,15 @@ async def list_subscription_plans():
             {key: plan[key] for key in ("code", "name", "amount_cents", "currency")}
             for plan in stripe_subscription_plans().values()
             if plan["active"]
-        ]
+        ],
+        # Honesto p/ painel: cartão/boleto recorrente automático;
+        # Pix mensal avulso (sem débito automático em conta BR).
+        "recurring_payment_methods": subscription_payment_methods(),
+        "pix": {
+            "available": True,
+            "recurring_automatic": pix_automatico_enabled(),
+            "mode": "automatic" if pix_automatico_enabled() else "monthly_one_time",
+        },
     }
 
 
@@ -2483,7 +2675,12 @@ async def subscription_checkout(
 ):
     identity = await _require_subscription_admin(authorization)
     try:
-        result = create_subscription_checkout(
+        create = (
+            create_subscription_pix_checkout
+            if payload.payment_method == "pix" and not pix_automatico_enabled()
+            else create_subscription_checkout
+        )
+        result = create(
             get_admin_db(), StripeSubscriptionProvider(),
             restaurant_id=identity["restaurant_id"],
             email=identity.get("email"), plan_code=payload.plan_code,
@@ -2541,6 +2738,11 @@ async def subscription_status(authorization: str | None = Header(default=None)):
     restaurant_row = (getattr(restaurant, "data", None) or [{}])[0]
     sub_row = (getattr(subscription, "data", None) or [{}])[0]
     return {
+        "access_blocked": subscription_access_blocked(
+            restaurant_row.get("subscription_status"),
+            past_due_since=restaurant_row.get("subscription_past_due_since"),
+            current_period_end=sub_row.get("current_period_end"),
+        ),
         "status": restaurant_row.get("subscription_status", "pending"),
         "plan_code": restaurant_row.get("subscription_plan_code"),
         "past_due_since": restaurant_row.get("subscription_past_due_since"),
@@ -2583,10 +2785,18 @@ async def stripe_webhook(request: Request):
     if registration.duplicate:
         return {"status": "duplicate"}
 
+    _obj = (body.get("data") or {}).get("object") or {}
     subscription_checkout_event = (
         event_type == "checkout.session.completed"
-        and ((body.get("data") or {}).get("object") or {}).get("mode") == "subscription"
-    )
+        and _obj.get("mode") == "subscription"
+    ) or (
+        event_type in {
+            "checkout.session.completed",
+            "checkout.session.async_payment_succeeded",
+            "checkout.session.async_payment_failed",
+        }
+        and (_obj.get("metadata") or {}).get("purpose") == "subscription_pix"
+    ) or event_type == "mandate.updated"
     if (event_type.startswith("customer.subscription.")
             or event_type.startswith("invoice.") or subscription_checkout_event):
         subscription_result = process_subscription_webhook(db, body, registration)

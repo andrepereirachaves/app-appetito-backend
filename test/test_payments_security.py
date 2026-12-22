@@ -95,6 +95,14 @@ def make_order(**overrides):
     return order
 
 
+@pytest.fixture(autouse=True)
+def tracking_token_ok():
+    # /payments/create exige o token de acompanhamento (BDD S5);
+    # estes testes cobrem o valor, o token tem teste próprio.
+    with patch("router._require_order_tracking_token", return_value=None):
+        yield
+
+
 @pytest.fixture
 def payment_db():
     db = FakeDB([make_order()])

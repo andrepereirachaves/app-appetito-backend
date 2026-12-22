@@ -301,7 +301,7 @@ class TestCreateOrderPricing:
 
     def test_delivery_fee_comes_from_restaurant_config(self, client, order_db):
         response = client.post(
-            "/orders/create", json=payload(type="delivery", delivery_fee=0)
+            "/orders/create", json=payload(type="delivery", delivery_fee=0, delivery_address="Rua A, 10")
         )
 
         assert response.status_code == 200, response.text

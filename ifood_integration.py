@@ -173,6 +173,13 @@ def process_event(db, client: IfoodClient, event: dict, registration) -> str:
     """Persist one event effect once; returns processed/ignored/config_error."""
     merchant = event_merchant_id(event)
     setting = next((row for row in _settings(db) if row.get("merchant_id") == merchant), None)
+    if setting and str(setting.get("order_mode") or "centralized").lower() != "centralized":
+        # S7b: loja em modo local é comandada só pelo app local.
+        # O núcleo não processa nem confirma evento dela.
+        from external_events import mark_ignored
+        mark_ignored(db, registration, restaurant_id=setting.get("restaurant_id"),
+                     reason="local_mode_managed_by_local_app")
+        return "ignored"
     if not setting:
         from external_events import mark_error
         mark_error(db, registration, "merchant_configuration_missing")
@@ -281,7 +288,14 @@ def process_event(db, client: IfoodClient, event: dict, registration) -> str:
 
 def poll_once(db, client: IfoodClient) -> int:
     settings = _settings(db)
-    merchants = sorted({row["merchant_id"] for row in settings if row.get("merchant_id")})
+    # S7b: polling centralizado só das lojas centralizadas. Loja em
+    # modo local nunca entra no x-polling-merchants, então o núcleo
+    # não consome nem confirma (ack) eventos do aplicativo local.
+    merchants = sorted({
+        row["merchant_id"] for row in settings
+        if row.get("merchant_id")
+        and str(row.get("order_mode") or "centralized").lower() == "centralized"
+    })
     if not merchants:
         return 0
     events = client.poll_events(merchants)
@@ -290,6 +304,10 @@ def poll_once(db, client: IfoodClient) -> int:
     for event in events:
         identifier = event_id(event)
         if not identifier:
+            continue
+        if event_merchant_id(event) not in merchants:
+            # Evento de loja local/fora do polling: não registra, não
+            # processa e NÃO confirma — fica para o app local.
             continue
         registration = register_event(
             db, provider="ifood", event_type=event_type(event),
