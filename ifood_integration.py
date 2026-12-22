@@ -163,6 +163,21 @@ def event_merchant_id(event: dict) -> str:
     return str(event.get("merchantId") or event.get("metadata", {}).get("merchantId") or "").strip()
 
 
+def _blocked_restaurant_ids(db) -> set[str]:
+    """S8: suspenso além da tolerância não processa evento iFood."""
+    try:
+        from operating_rules import restaurant_blocked
+
+        response = (db.from_("restaurants")
+                    .select("id, subscription_status, subscription_past_due_since")
+                    .execute())
+        rows = getattr(response, "data", None) or []
+        return {str(r["id"]) for r in rows
+                if isinstance(r, dict) and r.get("id") and restaurant_blocked(db, r)}
+    except Exception:
+        return set()
+
+
 def _settings(db) -> list[dict]:
     response = (db.from_("ifood_restaurant_settings")
                 .select("restaurant_id, merchant_id, order_mode").execute())
@@ -179,6 +194,11 @@ def process_event(db, client: IfoodClient, event: dict, registration) -> str:
         from external_events import mark_ignored
         mark_ignored(db, registration, restaurant_id=setting.get("restaurant_id"),
                      reason="local_mode_managed_by_local_app")
+        return "ignored"
+    if setting and str(setting.get("restaurant_id")) in _blocked_restaurant_ids(db):
+        from external_events import mark_ignored
+        mark_ignored(db, registration, restaurant_id=setting.get("restaurant_id"),
+                     reason="subscription_suspended")
         return "ignored"
     if not setting:
         from external_events import mark_error
@@ -291,10 +311,12 @@ def poll_once(db, client: IfoodClient) -> int:
     # S7b: polling centralizado só das lojas centralizadas. Loja em
     # modo local nunca entra no x-polling-merchants, então o núcleo
     # não consome nem confirma (ack) eventos do aplicativo local.
+    blocked = _blocked_restaurant_ids(db)
     merchants = sorted({
         row["merchant_id"] for row in settings
         if row.get("merchant_id")
         and str(row.get("order_mode") or "centralized").lower() == "centralized"
+        and str(row.get("restaurant_id")) not in blocked
     })
     if not merchants:
         return 0

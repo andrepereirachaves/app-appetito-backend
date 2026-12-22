@@ -197,11 +197,14 @@ def test_invalid_webhook_signature_is_rejected(client, monkeypatch):
 
 
 def test_all_order_commands_use_provider_adapter_and_cancel_reason_is_official(client):
-    db = Db({"ifood_restaurant_settings": [{"restaurant_id": "rest-1", "order_mode": "centralized"}],
+    db = Db({"legal_consents": [
+                 {"user_id": "user-1", "document_type": "terms", "document_version": "1.0"},
+                 {"user_id": "user-1", "document_type": "privacy", "document_version": "1.0"}],
+             "ifood_restaurant_settings": [{"restaurant_id": "rest-1", "order_mode": "centralized"}],
              "orders": [{"id": "local-1", "restaurant_id": "rest-1", "status": "new",
                          "ifood_delivery_by": "MERCHANT", "external_order_id": "ifood-order-1", "order_source": "ifood"}]})
     fake = FakeIfood(reasons=[{"code": "OUT_OF_STOCK", "label": "Indisponível"}])
-    with patch("router.require_user", new=AsyncMock(return_value={"restaurant_id": "rest-1", "role": "admin"})), \
+    with patch("router.require_user", new=AsyncMock(return_value={"id": "user-1", "restaurant_id": "rest-1", "role": "admin"})), \
          patch("router.get_admin_db", return_value=db), patch("router.IfoodClient", return_value=fake):
         response = client.post("/internal/ifood/orders/ifood-order-1/confirm", json={})
         assert response.status_code == 200
@@ -226,11 +229,14 @@ def test_all_order_commands_use_provider_adapter_and_cancel_reason_is_official(c
 
 
 def test_local_mode_does_not_allow_core_actions(client):
-    db = Db({"ifood_restaurant_settings": [{"restaurant_id": "rest-1", "order_mode": "local"}],
+    db = Db({"legal_consents": [
+                 {"user_id": "user-1", "document_type": "terms", "document_version": "1.0"},
+                 {"user_id": "user-1", "document_type": "privacy", "document_version": "1.0"}],
+             "ifood_restaurant_settings": [{"restaurant_id": "rest-1", "order_mode": "local"}],
              "orders": [{"id": "local-1", "restaurant_id": "rest-1",
                          "external_order_id": "ifood-order-1", "order_source": "ifood"}]})
     fake = FakeIfood()
-    with patch("router.require_user", new=AsyncMock(return_value={"restaurant_id": "rest-1", "role": "admin"})), \
+    with patch("router.require_user", new=AsyncMock(return_value={"id": "user-1", "restaurant_id": "rest-1", "role": "admin"})), \
          patch("router.get_admin_db", return_value=db), patch("router.IfoodClient", return_value=fake):
         response = client.post("/internal/ifood/orders/ifood-order-1/confirm", json={})
     assert response.status_code == 409

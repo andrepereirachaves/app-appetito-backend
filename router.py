@@ -34,6 +34,14 @@ from ifood_integration import (
     verify_signature as verify_ifood_signature,
 )
 from meta import send_facebook_menu_link, send_instagram_menu_link
+from operating_rules import (
+    is_open_now,
+    opening_hours,
+    require_legal_consent,
+    require_open_for_order,
+    require_restaurant_operating,
+    restaurant_blocked,
+)
 from order_payments import (
     decimal_money as _decimal_money,
     fetch_order as _fetch_order,
@@ -1414,6 +1422,8 @@ async def configure_ifood_restaurant(payload: dict, authorization: str | None = 
     restaurant_id = identity.get("restaurant_id")
     if identity.get("role") != "admin" or not restaurant_id:
         raise HTTPException(status_code=403, detail="Forbidden")
+    require_legal_consent(get_admin_db(), str(identity.get("id") or ""))
+    require_restaurant_operating(get_admin_db(), str(restaurant_id))
     merchant_id = str(payload.get("merchant_id") or "").strip()
     order_mode = str(payload.get("order_mode") or "centralized").strip().lower()
     if not merchant_id or len(merchant_id) > 120 or order_mode not in {"centralized", "local"}:
@@ -1495,6 +1505,8 @@ async def ifood_order_action(external_order_id: str, action: str, payload: dict 
     if action not in {"confirm", "cancel", "ready", "dispatch"}:
         raise HTTPException(status_code=404, detail="Action not found")
     db = get_admin_db()
+    require_legal_consent(db, str(identity.get("id") or ""))
+    require_restaurant_operating(db, str(restaurant_id))
     settings = db.from_("ifood_restaurant_settings").select("order_mode").eq(
         "restaurant_id", restaurant_id
     ).limit(1).execute()
@@ -1619,7 +1631,7 @@ async def abandoned_cart_remind(payload: AbandonedCartRequest, request: Request)
     try:
         rest_resp = (
             db.from_("restaurants")
-            .select("id, slug, active")
+            .select("id, slug, active, subscription_status, subscription_past_due_since")
             .eq("id", payload.restaurant_id)
             .eq("active", True)
             .is_("deleted_at", "null")
@@ -1636,6 +1648,8 @@ async def abandoned_cart_remind(payload: AbandonedCartRequest, request: Request)
         raise HTTPException(status_code=404, detail="Restaurant not found")
 
     restaurant = rest_resp.data[0]
+    if restaurant_blocked(db, restaurant):
+        raise HTTPException(status_code=402, detail="Restaurant subscription suspended")
     restaurant_id = restaurant["id"]
     restaurant_slug = restaurant["slug"]
 
@@ -1723,16 +1737,15 @@ async def create_order(payload: CreateOrderRequest):
 
         restaurant = rest_resp.data[0]
         restaurant_id = restaurant["id"]
-        if subscription_access_blocked(
-            restaurant.get("subscription_status"),
-            past_due_since=restaurant.get("subscription_past_due_since"),
-        ):
-            # S8: suspenso/inadimplente além da tolerância não recebe
-            # pedido novo. Login e assinatura seguem abertos p/ pagar.
+        if restaurant_blocked(db, restaurant):
+            # S8: suspenso/inadimplente além da tolerância (inclui Pix
+            # mensal vencido) não recebe pedido novo. Login e
+            # assinatura seguem abertos para pagar e reativar.
             raise HTTPException(
                 status_code=402, detail="Restaurant subscription suspended"
             )
         cfg = _restaurant_config(restaurant)
+        require_open_for_order(cfg)
 
         # --- Products: only this restaurant's active catalog counts. ---
         product_ids = list(dict.fromkeys(item.product_id for item in payload.items))
@@ -2219,6 +2232,7 @@ async def get_order(order_id: str, request: Request):
 async def validate_coupon(payload: CouponValidateRequest):
     """Public coupon validation — called from the checkout page."""
     db = get_admin_db()
+    require_restaurant_operating(db, payload.restaurant_id)
     resp = (
         db.from_("coupons")
         .select(
@@ -2308,17 +2322,16 @@ async def get_public_catalog(slug: str):
 
     restaurant = rest_resp.data[0]
     restaurant_id = restaurant["id"]
-    if subscription_access_blocked(
-        restaurant.get("subscription_status"),
-        past_due_since=restaurant.get("subscription_past_due_since"),
-    ):
+    if restaurant_blocked(db, restaurant):
         raise HTTPException(
             status_code=402, detail="Restaurant subscription suspended"
         )
     restaurant.pop("subscription_status", None)
     restaurant.pop("subscription_past_due_since", None)
 
-    cfg = restaurant.get("config_json") or {}
+    cfg = _restaurant_config(restaurant)
+    restaurant["opening_hours"] = opening_hours(cfg)
+    restaurant["is_open"] = is_open_now(cfg)
 
     def _public_url(u):
         # URLs gravadas pelo backend em Docker podem apontar para host.docker.internal,
@@ -2453,6 +2466,7 @@ async def create_payment(payload: PaymentRequest, request: Request):
         raise HTTPException(status_code=404, detail="Order not found")
     if not _is_payable_order(order):
         raise HTTPException(status_code=409, detail="Order is not payable")
+    require_restaurant_operating(db, str(order.get("restaurant_id") or ""))
 
     amount_cents = _order_total_cents(order)
     if payload.amount_cents is not None and payload.amount_cents != amount_cents:
@@ -2517,6 +2531,9 @@ async def create_pix_payment(payload: PixChargeRequest, request: Request):
     """Create (or return the active) Pix charge for a stored order."""
     _require_order_tracking_token(payload.order_id, request)
     db = get_admin_db()
+    order = _fetch_order(db, payload.order_id)
+    if order:
+        require_restaurant_operating(db, str(order.get("restaurant_id") or ""))
     try:
         return await pix_payments.create_pix_charge(
             db, payload.order_id, restaurant_id=payload.restaurant_id
@@ -2592,6 +2609,7 @@ async def refund_pix_payment(
         raise HTTPException(status_code=403, detail="Forbidden")
 
     db = get_admin_db()
+    require_legal_consent(db, str(identity.get("id") or ""))
     try:
         return await pix_payments.refund_pix_charge(
             db,
@@ -2674,6 +2692,7 @@ async def subscription_checkout(
     authorization: str | None = Header(default=None),
 ):
     identity = await _require_subscription_admin(authorization)
+    require_legal_consent(get_admin_db(), str(identity.get("id") or ""))
     try:
         create = (
             create_subscription_pix_checkout
@@ -2699,6 +2718,7 @@ async def subscription_change_plan(
     authorization: str | None = Header(default=None),
 ):
     identity = await _require_subscription_admin(authorization)
+    require_legal_consent(get_admin_db(), str(identity.get("id") or ""))
     try:
         return change_saas_plan(
             get_admin_db(), StripeSubscriptionProvider(),

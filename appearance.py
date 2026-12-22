@@ -30,6 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from auth_router import require_user
 from database import get_admin_db
+from operating_rules import require_legal_consent, require_restaurant_operating
 
 logger = logging.getLogger(__name__)
 
@@ -120,30 +121,15 @@ def _require_admin(identity: dict) -> str:
     return str(restaurant_id)
 
 
-def _require_not_suspended(restaurant_id: str) -> None:
-    """S8: escrita bloqueada p/ suspenso; leitura continua aberta."""
-    try:
-        result = (
-            get_admin_db()
-            .from_("restaurants")
-            .select("subscription_status,subscription_past_due_since")
-            .eq("id", restaurant_id)
-            .limit(1)
-            .execute()
-        )
-        rows = result.data or []
-    except Exception:
-        return  # leitura de status indisponível não trava a tela
-    if rows:
-        from stripe_subscriptions import access_blocked
+def _require_operating(identity: dict, restaurant_id: str) -> None:
+    """S3+S8: escrita exige consentimento e assinatura não suspensa.
 
-        if access_blocked(
-            rows[0].get("subscription_status"),
-            past_due_since=rows[0].get("subscription_past_due_since"),
-        ):
-            raise HTTPException(
-                status_code=402, detail="Restaurant subscription suspended"
-            )
+    Leitura continua aberta; login/assinatura seguem abertos para o
+    restaurante regularizar e reativar.
+    """
+    db = get_admin_db()
+    require_legal_consent(db, str(identity.get("id") or ""))
+    require_restaurant_operating(db, restaurant_id)
 
 
 def _validate(channel: str, payload: ChannelPayload) -> dict:
@@ -241,7 +227,7 @@ async def put_appearance(
     identity: dict = Depends(require_user),
 ):
     restaurant_id = _require_admin(identity)
-    _require_not_suspended(restaurant_id)
+    _require_operating(identity, restaurant_id)
     value = _validate(channel, payload)
     _upsert(restaurant_id, identity["id"], [{"channel": channel, **value}])
     channels, _ = _load_channels(restaurant_id)
@@ -256,7 +242,7 @@ async def apply_all(
 ):
     """Layout de vitrine p/ cardápio+totem; tema+cores p/ os três canais."""
     restaurant_id = _require_admin(identity)
-    _require_not_suspended(restaurant_id)
+    _require_operating(identity, restaurant_id)
     showcase = _validate("cardapio", payload)
     channels, _ = _load_channels(restaurant_id)
     rows = [

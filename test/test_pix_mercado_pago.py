@@ -394,6 +394,10 @@ class TestPixChargeCreation:
                 "payment_charges": [],
                 "payment_refunds": [],
                 "external_events": [],
+                "legal_consents": [
+                    {"user_id": "user-1", "document_type": "terms", "document_version": "1.0"},
+                    {"user_id": "user-1", "document_type": "privacy", "document_version": "1.0"},
+                ],
             }
         )
         provider = FakeProvider()
@@ -455,6 +459,10 @@ class TestPixChargeCreation:
                 "payment_charges": [],
                 "payment_refunds": [],
                 "external_events": [],
+                "legal_consents": [
+                    {"user_id": "user-1", "document_type": "terms", "document_version": "1.0"},
+                    {"user_id": "user-1", "document_type": "privacy", "document_version": "1.0"},
+                ],
             }
         )
         provider = FakeProvider()
@@ -487,6 +495,10 @@ class TestPixChargeCreation:
                 "payment_charges": [expired],
                 "payment_refunds": [],
                 "external_events": [],
+                "legal_consents": [
+                    {"user_id": "user-1", "document_type": "terms", "document_version": "1.0"},
+                    {"user_id": "user-1", "document_type": "privacy", "document_version": "1.0"},
+                ],
             }
         )
         provider = FakeProvider()
@@ -518,6 +530,10 @@ class TestPixChargeCreation:
                 "payment_charges": [charge_row()],
                 "payment_refunds": [],
                 "external_events": [],
+                "legal_consents": [
+                    {"user_id": "user-1", "document_type": "terms", "document_version": "1.0"},
+                    {"user_id": "user-1", "document_type": "privacy", "document_version": "1.0"},
+                ],
             }
         )
         provider = FakeProvider()
@@ -553,6 +569,10 @@ class TestMercadoPagoWebhook:
                 "payment_charges": [charge_row()],
                 "payment_refunds": [],
                 "external_events": [],
+                "legal_consents": [
+                    {"user_id": "user-1", "document_type": "terms", "document_version": "1.0"},
+                    {"user_id": "user-1", "document_type": "privacy", "document_version": "1.0"},
+                ],
             }
         )
         remote = PixCharge(
@@ -588,6 +608,10 @@ class TestMercadoPagoWebhook:
                 "payment_charges": [charge_row()],
                 "payment_refunds": [],
                 "external_events": [],
+                "legal_consents": [
+                    {"user_id": "user-1", "document_type": "terms", "document_version": "1.0"},
+                    {"user_id": "user-1", "document_type": "privacy", "document_version": "1.0"},
+                ],
             }
         )
         remote = PixCharge(
@@ -667,6 +691,10 @@ class TestMercadoPagoWebhook:
                 "payment_charges": [charge_row()],
                 "payment_refunds": [],
                 "external_events": [],
+                "legal_consents": [
+                    {"user_id": "user-1", "document_type": "terms", "document_version": "1.0"},
+                    {"user_id": "user-1", "document_type": "privacy", "document_version": "1.0"},
+                ],
             }
         )
         provider = FakeProvider(remote=remote, event=webhook_event())
@@ -698,6 +726,10 @@ class TestMercadoPagoWebhook:
                 "payment_charges": [charge_row()],
                 "payment_refunds": [],
                 "external_events": [],
+                "legal_consents": [
+                    {"user_id": "user-1", "document_type": "terms", "document_version": "1.0"},
+                    {"user_id": "user-1", "document_type": "privacy", "document_version": "1.0"},
+                ],
             }
         )
 
@@ -746,6 +778,10 @@ class TestPixStatus:
                 ],
                 "payment_refunds": [],
                 "external_events": [],
+                "legal_consents": [
+                    {"user_id": "user-1", "document_type": "terms", "document_version": "1.0"},
+                    {"user_id": "user-1", "document_type": "privacy", "document_version": "1.0"},
+                ],
             }
         )
         with patch("router.get_admin_db", return_value=db):
@@ -776,6 +812,10 @@ class TestPixRefund:
                 "payment_charges": [charge_row(status="paid")],
                 "payment_refunds": [],
                 "external_events": [],
+                "legal_consents": [
+                    {"user_id": "user-1", "document_type": "terms", "document_version": "1.0"},
+                    {"user_id": "user-1", "document_type": "privacy", "document_version": "1.0"},
+                ],
             }
         )
         refund = PixRefund(
