@@ -529,6 +529,21 @@ Polling permanece o caminho oficial até essa ativação. A migration
 `20261217100000_ifood_centralized_orders.sql` é revisável e não deve ser
 aplicada sem aprovação do André/Muse.
 
+### Aparência por canal (layouts, temas e cores da marca)
+
+A configuração é feita só no painel/desktop; cardápio e totem leem e
+aplicam. Endpoints: `GET /appearance`, `PUT /appearance/{channel}` e
+`POST /appearance/apply-all` (admin do restaurante, JWT do núcleo) e
+`GET /public/appearance/{slug}` (público, só campos visuais). Canais:
+`cardapio`, `aplicacao`, `totem`; layout de vitrine `layout-01..10`
+para cardápio/totem, layouts de painel para a aplicação, 10 temas e
+cores customizadas por componente (`primary_color`, `background_color`,
+`surface_color`, `text_color`, `header_color`, `accent_color`, hex
+`#RRGGBB`) por cima do tema preset. A migration
+`20261222000000_create_restaurant_appearance.sql` está escrita e não
+aplicada; sem ela, a leitura devolve o padrão com `persisted=false` e a
+escrita responde 503, sem fingir salvamento.
+
 ---
 
 ## Fluxo de Funcionamento
