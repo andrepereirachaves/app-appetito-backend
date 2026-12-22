@@ -65,7 +65,11 @@ class FakeQuery:
 
 class FakeDB:
     def __init__(self, tables=None, fail_tables=()):
-        self.tables = tables or {}
+        # S3: admin dos testes já consentiu termos+privacidade.
+        self.tables = {"legal_consents": [
+            {"user_id": "user-1", "document_type": "terms", "document_version": "1.0"},
+            {"user_id": "user-1", "document_type": "privacy", "document_version": "1.0"},
+        ], **(tables or {})}
         self.fail_tables = set(fail_tables)
         self.upserts = []
 

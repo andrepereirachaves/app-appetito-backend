@@ -554,6 +554,9 @@ def test_appearance_validation_422(client, channel, payload):
     from main import app
     from auth_router import require_user
     db = FakeDB({"restaurants": [{"id": "rest-1", "subscription_status": "active"}],
+                 "legal_consents": [
+                     {"user_id": "u1", "document_type": "terms", "document_version": "1.0"},
+                     {"user_id": "u1", "document_type": "privacy", "document_version": "1.0"}],
                  "restaurant_appearance": []})
     app.dependency_overrides[require_user] = fake_user
     try:
