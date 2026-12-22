@@ -5,6 +5,7 @@ import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from appearance import appearance_router
 from auth_router import auth_router
 from logging_config import configure_logging
 from router import router
@@ -59,6 +60,7 @@ app.add_middleware(BodySizeLimitMiddleware)
 
 app.include_router(router)
 app.include_router(auth_router)
+app.include_router(appearance_router)
 
 
 @app.on_event("startup")
