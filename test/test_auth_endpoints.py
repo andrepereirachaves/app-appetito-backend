@@ -345,7 +345,7 @@ def test_auth_not_configured_fails_closed_503(client, auth_mocks):
 
 ONBOARDING_BODY = {
     "name": "Açaí do Zé",
-    "document": "12345678000199",
+    "document": "11222333000181",
     "phone": "98999990000",
     "cep": "65000000",
     "street": "Rua das Flores",

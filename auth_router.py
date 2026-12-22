@@ -45,10 +45,46 @@ class Credentials(EmailPayload):
     password: str = Field(min_length=8, max_length=72)
 
 
+_COMMON_PASSWORDS = {
+    "12345678", "123456789", "1234567890", "password", "password1",
+    "senha123", "senha1234", "qwerty123", "11111111", "00000000",
+    "87654321", "abc12345", "admin123", "appetito", "restaurante",
+}
+
+
+def validate_strong_password(value: str) -> str:
+    """Reject trivially guessable passwords (BDD: 12345678/password passed)."""
+    lowered = value.lower()
+    if lowered in _COMMON_PASSWORDS:
+        raise ValueError("password too weak")
+    if len(set(value)) == 1:
+        raise ValueError("password too weak")
+    if value.isdigit() and (
+        value in "".join(str(i % 10) for i in range(30))
+        or value in "".join(str(9 - (i % 10)) for i in range(30))
+    ):
+        raise ValueError("password too weak")
+    if not any(c.isalpha() for c in value) or not any(c.isdigit() for c in value):
+        raise ValueError("password must contain letters and digits")
+    return value
+
+
+class RegisterPayload(Credentials):
+    @field_validator("password")
+    @classmethod
+    def strong_password(cls, value: str) -> str:
+        return validate_strong_password(value)
+
+
 class ResetPasswordPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     password: str = Field(min_length=8, max_length=72)
+
+    @field_validator("password")
+    @classmethod
+    def strong_password(cls, value: str) -> str:
+        return validate_strong_password(value)
 
 
 def _auth_client_or_503():
@@ -62,13 +98,27 @@ def _auth_client_or_503():
 
 
 def _error_code(exc: Exception) -> str:
-    code = getattr(exc, "code", None) or ""
+    code = str(getattr(exc, "code", None) or "")
     message = str(getattr(exc, "message", "") or exc).lower()
+    status = getattr(exc, "status", None) or getattr(exc, "status_code", None)
     if code == "email_not_confirmed" or "email not confirmed" in message:
         return "email_not_confirmed"
-    if code == "weak_password" or "password" in message and "weak" in message:
+    if code == "weak_password" or ("password" in message and "weak" in message):
         return "weak_password"
-    return str(code)
+    if code in {"user_already_exists", "email_exists"} or "already registered" in message or "already exists" in message:
+        return "user_already_exists"
+    if code in {"email_address_invalid", "validation_failed"} or "invalid email" in message or "unable to validate email" in message:
+        return "email_address_invalid"
+    if (
+        status == 429
+        or code in {"over_email_send_rate_limit", "over_request_rate_limit", "over_sms_send_rate_limit"}
+        or "rate limit" in message
+        or "too many" in message
+    ):
+        return "rate_limited"
+    if isinstance(status, int) and status >= 500:
+        return "auth_unavailable"
+    return code
 
 
 def _resolve_identity(user_id: str, email: str | None) -> dict:
@@ -141,11 +191,14 @@ async def require_user(authorization: str | None = Header(default=None)) -> dict
 
 
 @auth_router.post("/register", status_code=202)
-async def register(payload: Credentials):
+async def register(payload: RegisterPayload):
     """Create the Auth account; e-mail confirmation is required to log in.
 
-    Always answers the same generic confirmation-pending body, whether or
-    not the e-mail already has an account.
+    Anti-enumeration covers only "e-mail already registered": that case
+    gets the same generic confirmation-pending body as a fresh sign-up.
+    Real failures are honest (BDD critico 2): a rate-limited e-mail send
+    or an Auth outage must never be masked as "confirm your e-mail"
+    when no account was created.
     """
     client = _auth_client_or_503()
     try:
@@ -153,14 +206,38 @@ async def register(payload: Credentials):
             {"email": payload.email, "password": payload.password}
         )
     except Exception as exc:
-        if _error_code(exc) == "weak_password":
+        code = _error_code(exc)
+        if code == "weak_password":
             raise HTTPException(
                 status_code=422,
                 detail={"code": "weak_password", "message": "Password too weak"},
             )
-        # Already registered, rate limited or any other Auth error: keep
-        # the generic answer so registration cannot enumerate accounts.
-        logger.info("register returned generic response (%s)", type(exc).__name__)
+        if code == "email_address_invalid":
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "invalid_email", "message": "Invalid e-mail"},
+            )
+        if code == "rate_limited":
+            logger.warning("register rate limited by auth provider")
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "code": "register_rate_limited",
+                    "message": "Too many attempts; try again in a few minutes",
+                },
+            )
+        if code != "user_already_exists":
+            logger.warning(
+                "register failed error=%s code=%s", type(exc).__name__, code or "-"
+            )
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "register_unavailable",
+                    "message": "Registration unavailable; try again later",
+                },
+            )
+        logger.info("register returned generic response (existing e-mail)")
     return {
         "status": "confirmation_pending",
         "message": "Check your e-mail to confirm the account",
@@ -328,9 +405,91 @@ class OnboardingPayload(BaseModel):
     @field_validator("name")
     @classmethod
     def name_not_blank(cls, value: str) -> str:
-        if not value:
+        if len(value) < 2:
             raise ValueError("name is required")
         return value
+
+    @field_validator("document")
+    @classmethod
+    def document_valid(cls, value: str) -> str:
+        """CPF (11) or CNPJ (14) with check digits, when informed."""
+        if not value:
+            return value
+        digits = re.sub(r"\D", "", value)
+        if len(digits) == 11:
+            valid = _cpf_valid(digits)
+        elif len(digits) == 14:
+            valid = _cnpj_valid(digits)
+        else:
+            valid = False
+        if not valid:
+            raise ValueError("invalid document")
+        return digits
+
+    @field_validator("phone")
+    @classmethod
+    def phone_valid(cls, value: str) -> str:
+        if not value:
+            return value
+        digits = re.sub(r"\D", "", value)
+        if digits.startswith("55") and len(digits) in {12, 13}:
+            digits = digits[2:]
+        if len(digits) not in {10, 11} or digits[0] == "0":
+            raise ValueError("invalid phone")
+        if len(digits) == 11 and digits[2] != "9":
+            raise ValueError("invalid phone")
+        return digits
+
+    @field_validator("cep")
+    @classmethod
+    def cep_valid(cls, value: str) -> str:
+        if not value:
+            return value
+        digits = re.sub(r"\D", "", value)
+        if len(digits) != 8:
+            raise ValueError("invalid cep")
+        return digits
+
+    @field_validator("state")
+    @classmethod
+    def state_valid(cls, value: str) -> str:
+        if not value:
+            return value
+        uf = value.strip().upper()
+        if uf not in _UFS:
+            raise ValueError("invalid state")
+        return uf
+
+
+_UFS = {
+    "AC", "AL", "AP", "AM", "BA", "CE", "DF", "ES", "GO", "MA", "MT", "MS",
+    "MG", "PA", "PB", "PR", "PE", "PI", "RJ", "RN", "RS", "RO", "RR", "SC",
+    "SP", "SE", "TO",
+}
+
+
+def _check_digit(digits: str, weights) -> int:
+    total = sum(int(d) * w for d, w in zip(digits, weights))
+    rest = total % 11
+    return 0 if rest < 2 else 11 - rest
+
+
+def _cpf_valid(digits: str) -> bool:
+    if len(set(digits)) == 1:
+        return False
+    return (
+        _check_digit(digits[:9], range(10, 1, -1)) == int(digits[9])
+        and _check_digit(digits[:10], range(11, 1, -1)) == int(digits[10])
+    )
+
+
+def _cnpj_valid(digits: str) -> bool:
+    if len(set(digits)) == 1:
+        return False
+    return (
+        _check_digit(digits[:12], [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]) == int(digits[12])
+        and _check_digit(digits[:13], [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]) == int(digits[13])
+    )
 
 
 def _slugify(name: str) -> str:

@@ -120,6 +120,32 @@ def _require_admin(identity: dict) -> str:
     return str(restaurant_id)
 
 
+def _require_not_suspended(restaurant_id: str) -> None:
+    """S8: escrita bloqueada p/ suspenso; leitura continua aberta."""
+    try:
+        result = (
+            get_admin_db()
+            .from_("restaurants")
+            .select("subscription_status,subscription_past_due_since")
+            .eq("id", restaurant_id)
+            .limit(1)
+            .execute()
+        )
+        rows = result.data or []
+    except Exception:
+        return  # leitura de status indisponível não trava a tela
+    if rows:
+        from stripe_subscriptions import access_blocked
+
+        if access_blocked(
+            rows[0].get("subscription_status"),
+            past_due_since=rows[0].get("subscription_past_due_since"),
+        ):
+            raise HTTPException(
+                status_code=402, detail="Restaurant subscription suspended"
+            )
+
+
 def _validate(channel: str, payload: ChannelPayload) -> dict:
     if payload.layout not in LAYOUTS_BY_CHANNEL[channel]:
         raise HTTPException(status_code=422, detail="Invalid layout for channel")
@@ -215,6 +241,7 @@ async def put_appearance(
     identity: dict = Depends(require_user),
 ):
     restaurant_id = _require_admin(identity)
+    _require_not_suspended(restaurant_id)
     value = _validate(channel, payload)
     _upsert(restaurant_id, identity["id"], [{"channel": channel, **value}])
     channels, _ = _load_channels(restaurant_id)
@@ -229,6 +256,7 @@ async def apply_all(
 ):
     """Layout de vitrine p/ cardápio+totem; tema+cores p/ os três canais."""
     restaurant_id = _require_admin(identity)
+    _require_not_suspended(restaurant_id)
     showcase = _validate("cardapio", payload)
     channels, _ = _load_channels(restaurant_id)
     rows = [
