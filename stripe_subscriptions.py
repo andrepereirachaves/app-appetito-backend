@@ -87,6 +87,10 @@ def trial_days() -> int:
 
 
 def grace_days() -> int:
+    # Nome genérico da troca para o Mercado Pago; o nome Stripe segue
+    # aceito para não quebrar o ambiente já configurado.
+    if os.environ.get("SUBSCRIPTION_GRACE_DAYS", "").strip():
+        return _positive_env_int("SUBSCRIPTION_GRACE_DAYS", 7)
     return _positive_env_int("STRIPE_SUBSCRIPTION_GRACE_DAYS", 7)
 
 
@@ -878,21 +882,43 @@ def _process_pix_checkout_event(db, event_type: str, obj: dict, registration) ->
 def suspend_past_due_subscriptions(db, *, now: datetime | None = None) -> int:
     """Suspend restaurants only after the configured payment grace interval.
 
-    Pix mensal avulso (sem stripe_subscription_id) vencido vira
-    past_due a partir do fim do período pago; depois da tolerância,
-    suspended — e access_blocked() barra catálogo/pedidos (S8).
+    Pix mensal avulso (sem assinatura recorrente no provedor) vencido
+    vira past_due a partir do fim do período pago; depois da
+    tolerância, suspended — e access_blocked() barra catálogo/pedidos
+    (S8). Assinatura recorrente (Stripe ou Mercado Pago) quem manda é
+    a fatura. Cancelamento agendado vence no fim do período pago.
     """
     now = now or _utc_now()
-    expired = (db.from_(SUBSCRIPTIONS_TABLE)
-               .select("restaurant_id, status, current_period_end, stripe_subscription_id")
-               .eq("status", "active")
-               .lt("current_period_end", now.isoformat()).execute())
+    try:
+        expired = (db.from_(SUBSCRIPTIONS_TABLE)
+                   .select("restaurant_id, status, current_period_end, "
+                           "stripe_subscription_id, provider_subscription_id, "
+                           "cancel_at_period_end, cancellation_effective_at")
+                   .eq("status", "active")
+                   .lt("current_period_end", now.isoformat()).execute())
+    except Exception:
+        # Antes da migration provider_*: só colunas Stripe existem.
+        expired = (db.from_(SUBSCRIPTIONS_TABLE)
+                   .select("restaurant_id, status, current_period_end, "
+                           "stripe_subscription_id, cancel_at_period_end, "
+                           "cancellation_effective_at")
+                   .eq("status", "active")
+                   .lt("current_period_end", now.isoformat()).execute())
     for row in getattr(expired, "data", None) or []:
-        if row.get("stripe_subscription_id"):
-            continue  # recorrente Stripe: quem manda é a fatura
         restaurant_id = row.get("restaurant_id")
         if not restaurant_id:
             continue
+        if row.get("cancel_at_period_end"):
+            db.from_(SUBSCRIPTIONS_TABLE).update({
+                "status": "canceled",
+                "updated_at": now.isoformat(),
+            }).eq("restaurant_id", restaurant_id).eq("status", "active").execute()
+            db.from_("restaurants").update({
+                "subscription_status": "canceled",
+            }).eq("id", restaurant_id).execute()
+            continue
+        if row.get("stripe_subscription_id") or row.get("provider_subscription_id"):
+            continue  # recorrente: quem manda é a fatura do provedor
         db.from_(SUBSCRIPTIONS_TABLE).update({
             "status": "past_due",
             "past_due_since": row.get("current_period_end"),

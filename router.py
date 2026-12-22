@@ -57,15 +57,11 @@ from stripe_subscriptions import (
     StripeSubscriptionProvider,
     SubscriptionError,
     access_blocked as subscription_access_blocked,
-    cancel_subscription as cancel_saas_subscription,
-    change_plan as change_saas_plan,
-    create_checkout as create_subscription_checkout,
-    create_pix_checkout as create_subscription_pix_checkout,
     pix_automatico_enabled,
-    plan_catalog as stripe_subscription_plans,
     process_webhook as process_subscription_webhook,
     subscription_payment_methods,
 )
+import mercado_pago_subscriptions as mp_subscriptions
 import pix_payments
 from pix_payments import PixPaymentError
 from telegram_bot import send_menu_link as send_tg_menu_link
@@ -309,9 +305,10 @@ class AbandonedCartRequest(BaseModel):
 class SubscriptionCheckoutRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     plan_code: str = Field(..., min_length=1, max_length=80)
-    # card/boleto = recorrente automático; pix = mensal avulso (conta
-    # BR não tem Pix Automático recorrente). Padrão mantém o fluxo
-    # antigo do painel.
+    # card = recorrente automático no provedor da assinatura
+    # (Mercado Pago: cartão/saldo no checkout hospedado; boleto só na
+    # rota de reversão Stripe); pix = mensal avulso, sem débito
+    # automático. Padrão mantém o fluxo antigo do painel.
     payment_method: Literal["card", "boleto", "pix"] = "card"
 
 
@@ -2656,32 +2653,62 @@ def _subscription_http_error(exc: SubscriptionError) -> HTTPException:
     code = str(exc)
     status = {
         "plan_unavailable": 422,
+        "payer_email_required": 422,
         "subscription_already_exists": 409,
         "subscription_not_found": 404,
         "subscription_state_conflict": 409,
         "stripe_not_configured": 503,
+        "mercadopago_not_configured": 503,
         "plan_configuration_mismatch": 503,
         "plan_configuration_unavailable": 503,
     }.get(code, 503)
     return HTTPException(status_code=status, detail=code)
 
 
+def _subscription_backend():
+    """(nome, módulo, provider) do provedor da assinatura SaaS.
+
+    Padrão Mercado Pago; ``SUBSCRIPTION_PROVIDER=stripe`` é a reversão.
+    Os dois módulos expõem a mesma interface (plan_catalog,
+    create_checkout, create_pix_checkout, change_plan,
+    cancel_subscription), então o painel não muda de contrato.
+    """
+    name = mp_subscriptions.subscription_provider_name()
+    if name == "stripe":
+        import stripe_subscriptions as stripe_backend
+
+        return name, stripe_backend, StripeSubscriptionProvider()
+    return name, mp_subscriptions, mp_subscriptions.MercadoPagoSubscriptionProvider()
+
+
 @router.get("/subscriptions/plans")
 async def list_subscription_plans():
-    """Public plan display data; Stripe Price IDs stay on the server."""
+    """Public plan display data; provider plan ids stay on the server."""
+    try:
+        provider_name, backend, _provider = _subscription_backend()
+    except SubscriptionError as exc:
+        raise _subscription_http_error(exc) from None
+    if provider_name == "stripe":
+        recurring_methods = subscription_payment_methods()
+        pix_mode = "automatic" if pix_automatico_enabled() else "monthly_one_time"
+    else:
+        # Checkout hospedado de Assinaturas (BR): cartão de crédito e
+        # saldo em conta. Pix é mensal avulso; Pix Automático não é
+        # oferecido em Assinaturas do Mercado Pago.
+        recurring_methods = ["card", "account_money"]
+        pix_mode = "monthly_one_time"
     return {
+        "provider": provider_name,
         "plans": [
             {key: plan[key] for key in ("code", "name", "amount_cents", "currency")}
-            for plan in stripe_subscription_plans().values()
+            for plan in backend.plan_catalog().values()
             if plan["active"]
         ],
-        # Honesto p/ painel: cartão/boleto recorrente automático;
-        # Pix mensal avulso (sem débito automático em conta BR).
-        "recurring_payment_methods": subscription_payment_methods(),
+        "recurring_payment_methods": recurring_methods,
         "pix": {
             "available": True,
-            "recurring_automatic": pix_automatico_enabled(),
-            "mode": "automatic" if pix_automatico_enabled() else "monthly_one_time",
+            "recurring_automatic": pix_mode == "automatic",
+            "mode": pix_mode,
         },
     }
 
@@ -2694,20 +2721,24 @@ async def subscription_checkout(
     identity = await _require_subscription_admin(authorization)
     require_legal_consent(get_admin_db(), str(identity.get("id") or ""))
     try:
+        provider_name, backend, provider = _subscription_backend()
+        if payload.payment_method == "boleto" and provider_name != "stripe":
+            raise SubscriptionError("payment_method_unavailable")
         create = (
-            create_subscription_pix_checkout
-            if payload.payment_method == "pix" and not pix_automatico_enabled()
-            else create_subscription_checkout
+            backend.create_pix_checkout
+            if payload.payment_method == "pix"
+            and not (provider_name == "stripe" and pix_automatico_enabled())
+            else backend.create_checkout
         )
         result = create(
-            get_admin_db(), StripeSubscriptionProvider(),
+            get_admin_db(), provider,
             restaurant_id=identity["restaurant_id"],
             email=identity.get("email"), plan_code=payload.plan_code,
             app_domain=APP_DOMAIN,
         )
-        if not result.get("checkout_url"):
-            raise SubscriptionError("stripe_checkout_failed")
-        return result
+        if not result.get("checkout_url") and not result.get("copy_paste_code"):
+            raise SubscriptionError("subscription_checkout_failed")
+        return {"provider": provider_name, **result}
     except SubscriptionError as exc:
         raise _subscription_http_error(exc) from None
 
@@ -2720,8 +2751,9 @@ async def subscription_change_plan(
     identity = await _require_subscription_admin(authorization)
     require_legal_consent(get_admin_db(), str(identity.get("id") or ""))
     try:
-        return change_saas_plan(
-            get_admin_db(), StripeSubscriptionProvider(),
+        _name, backend, provider = _subscription_backend()
+        return backend.change_plan(
+            get_admin_db(), provider,
             restaurant_id=identity["restaurant_id"], plan_code=payload.plan_code,
         )
     except SubscriptionError as exc:
@@ -2732,8 +2764,9 @@ async def subscription_change_plan(
 async def subscription_cancel(authorization: str | None = Header(default=None)):
     identity = await _require_subscription_admin(authorization)
     try:
-        return cancel_saas_subscription(
-            get_admin_db(), StripeSubscriptionProvider(),
+        _name, backend, provider = _subscription_backend()
+        return backend.cancel_subscription(
+            get_admin_db(), provider,
             restaurant_id=identity["restaurant_id"],
         )
     except SubscriptionError as exc:
@@ -2748,21 +2781,43 @@ async def subscription_status(authorization: str | None = Header(default=None)):
     restaurant = (db.from_("restaurants")
                   .select("subscription_status, subscription_plan_code, subscription_past_due_since")
                   .eq("id", restaurant_id).limit(1).execute())
-    subscription = (db.from_("restaurant_subscriptions")
-                    .select("status, current_period_end, trial_end, cancel_at_period_end, cancellation_effective_at")
-                    .eq("restaurant_id", restaurant_id).limit(1).execute())
-    invoices = (db.from_("subscription_invoices")
-                .select("stripe_invoice_id, amount_due, amount_paid, currency, status, due_at, paid_at, hosted_invoice_url, period_start, period_end")
-                .eq("restaurant_id", restaurant_id)
-                .order("created_at", desc=True).limit(12).execute())
+    # Colunas genéricas provider_* vêm da migration da troca para o
+    # Mercado Pago; antes dela, cai para as colunas Stripe existentes
+    # para o status não quebrar na janela de implantação.
+    try:
+        subscription = (db.from_("restaurant_subscriptions")
+                        .select("provider, status, current_period_end, trial_end, cancel_at_period_end, cancellation_effective_at")
+                        .eq("restaurant_id", restaurant_id).limit(1).execute())
+        invoices = (db.from_("subscription_invoices")
+                    .select("provider, provider_invoice_id, stripe_invoice_id, amount_due, amount_paid, currency, status, due_at, paid_at, hosted_invoice_url, period_start, period_end")
+                    .eq("restaurant_id", restaurant_id)
+                    .order("created_at", desc=True).limit(12).execute())
+    except Exception:
+        subscription = (db.from_("restaurant_subscriptions")
+                        .select("status, current_period_end, trial_end, cancel_at_period_end, cancellation_effective_at")
+                        .eq("restaurant_id", restaurant_id).limit(1).execute())
+        invoices = (db.from_("subscription_invoices")
+                    .select("stripe_invoice_id, amount_due, amount_paid, currency, status, due_at, paid_at, hosted_invoice_url, period_start, period_end")
+                    .eq("restaurant_id", restaurant_id)
+                    .order("created_at", desc=True).limit(12).execute())
     restaurant_row = (getattr(restaurant, "data", None) or [{}])[0]
     sub_row = (getattr(subscription, "data", None) or [{}])[0]
+    invoice_rows = []
+    for invoice in getattr(invoices, "data", None) or []:
+        row = dict(invoice)
+        # Compatibilidade com o painel atual, que usa stripe_invoice_id
+        # como chave; o id genérico é provider_invoice_id.
+        row["invoice_id"] = row.get("provider_invoice_id") or row.get("stripe_invoice_id")
+        if not row.get("stripe_invoice_id"):
+            row["stripe_invoice_id"] = row["invoice_id"]
+        invoice_rows.append(row)
     return {
         "access_blocked": subscription_access_blocked(
             restaurant_row.get("subscription_status"),
             past_due_since=restaurant_row.get("subscription_past_due_since"),
             current_period_end=sub_row.get("current_period_end"),
         ),
+        "provider": sub_row.get("provider"),
         "status": restaurant_row.get("subscription_status", "pending"),
         "plan_code": restaurant_row.get("subscription_plan_code"),
         "past_due_since": restaurant_row.get("subscription_past_due_since"),
@@ -2770,7 +2825,7 @@ async def subscription_status(authorization: str | None = Header(default=None)):
         "trial_end": sub_row.get("trial_end"),
         "cancel_at_period_end": sub_row.get("cancel_at_period_end", False),
         "cancellation_effective_at": sub_row.get("cancellation_effective_at"),
-        "invoices": getattr(invoices, "data", None) or [],
+        "invoices": invoice_rows,
     }
 
 
@@ -2867,7 +2922,7 @@ async def stripe_webhook(request: Request):
 
 @router.post("/webhook/mercadopago")
 async def mercadopago_webhook(request: Request):
-    """Handle a verified Mercado Pago Pix/payment webhook via OC-03 envelope."""
+    """Handle a verified Mercado Pago webhook (Pix de pedido e assinatura)."""
     payload = await request.body()
     try:
         provider = payment_provider.get_payment_provider()
@@ -2909,8 +2964,47 @@ async def mercadopago_webhook(request: Request):
 
     restaurant_id = None
     try:
+        # Assinatura SaaS no mesmo webhook: tópicos de preapproval e
+        # fatura recorrente não são Pix de pedido. O recurso é relido
+        # na API do Mercado Pago dentro do adaptador.
+        topic = str(body.get("type") or body.get("topic") or "").strip().lower()
+        if topic in {"subscription_preapproval", "subscription_authorized_payment"}:
+            result, restaurant_id = mp_subscriptions.process_webhook(
+                db,
+                mp_subscriptions.MercadoPagoSubscriptionProvider(),
+                topic=topic,
+                resource_id=event.resource_id,
+                registration=registration,
+            )
+            if result == "error":
+                raise HTTPException(
+                    status_code=500, detail="Subscription event processing failed"
+                )
+            return {"status": result}
         outcome = await pix_payments.process_payment_webhook(db, provider, event)
         restaurant_id = outcome.restaurant_id
+        if (
+            outcome.kind == "ignored"
+            and outcome.reason in {
+                "order_not_found", "order_reference_missing", "payment_not_approved",
+            }
+            and mp_subscriptions.configured()
+        ):
+            # Pode ser o Pix mensal avulso da assinatura (external_
+            # reference próprio), que não é cobrança de pedido.
+            result, sub_restaurant_id = mp_subscriptions.process_webhook(
+                db,
+                mp_subscriptions.MercadoPagoSubscriptionProvider(),
+                topic="payment",
+                resource_id=event.resource_id,
+                registration=registration,
+            )
+            if result == "error":
+                raise HTTPException(
+                    status_code=500, detail="Subscription event processing failed"
+                )
+            if result != "not_subscription":
+                return {"status": result}
         if outcome.kind == "ignored":
             mark_event_ignored(
                 db,
