@@ -13,7 +13,15 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Literal
 
 import httpx
-from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Request
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+)
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from auth_router import require_user
@@ -2166,6 +2174,318 @@ async def create_order(payload: CreateOrderRequest):
             type(exc).__name__,
         )
         raise HTTPException(status_code=500, detail="Failed to create order")
+
+
+# ==========================================
+# FILA DE PEDIDOS DO PAINEL (cozinha/KDS/mesas/pedidos)
+# ==========================================
+# O painel chama GET /orders/ (quadro e KDS), GET /orders (mesas),
+# GET /orders?all=true (fiscal) e PATCH /orders/{id}/status (avançar/
+# arrastar no quadro). Tudo autenticado por JWT e escopado pelo
+# restaurant_id da membership (users.restaurant_id): pedido de outra
+# loja não aparece na lista e o PATCH responde 404, sem vazar
+# existência. Leitura segue aberta para loja suspensa/sem
+# consentimento (mesmo critério da aparência); a escrita exige
+# consentimento (S3) e assinatura não suspensa (S8).
+
+_ORDER_QUEUE_FIELDS = (
+    "id, restaurant_id, customer_id, table_id, courier_id, type, status, "
+    "subtotal, delivery_fee, discount_amount, total, payment_method, "
+    "payment_status, order_source, external_order_id, notes, coupon_code, "
+    "customer_cpf, delivery_address, delivery_number, delivery_complement, "
+    "delivery_neighborhood, delivery_city, delivery_state, "
+    "delivery_zipcode, ifood_delivery_by, ifood_change_for, "
+    "ifood_card_brand, created_at, updated_at"
+)
+_ORDER_ITEM_FIELDS = (
+    "id, order_id, product_id, product_name, quantity, unit_price, "
+    "total_price, notes, options"
+)
+# Status que a fila conhece (quadro do painel + iFood gravado no núcleo).
+_ORDER_QUEUE_STATUSES = {
+    "new", "preparing", "ready", "out_for_delivery", "delivered",
+    "finished", "canceled", "cancelled", "dispatched", "completed",
+    "scheduled", "pending",
+}
+# Fluxo manual do quadro: avançar (inclusive pular etapa no arrastar)
+# e cancelar antes da entrega; nunca regredir nem sair de terminal.
+# Pedido iFood não entra aqui: quem comanda é a ação iFood própria,
+# para não dessincronizar com a plataforma.
+_ORDER_FLOW = ["new", "preparing", "ready", "out_for_delivery",
+               "delivered", "finished"]
+_ORDER_CANCELABLE = {"new", "preparing", "ready"}
+_ORDER_QUEUE_LIMIT = 200
+_ORDER_QUEUE_LIMIT_ALL = 1000
+
+
+class OrderStatusPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: str = Field(min_length=1, max_length=32)
+
+
+def _order_membership(identity: dict) -> str:
+    restaurant_id = identity.get("restaurant_id")
+    if not restaurant_id:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    return str(restaurant_id)
+
+
+def _panel_item_options(raw) -> dict | None:
+    """options gravado -> formato do painel {size, addons[{name,price_cents}]}.
+
+    Mantém size_id/option_ids para quem já lê o formato do núcleo.
+    """
+    if not isinstance(raw, dict) or not raw:
+        return None
+    addons = []
+    for entry in raw.get("options") or []:
+        if not isinstance(entry, dict) or not entry.get("name"):
+            continue
+        addition = _decimal_money(entry.get("price_addition")) or Decimal("0")
+        addons.append({
+            "name": entry["name"],
+            "quantity": entry.get("quantity") or 1,
+            "price_cents": int((addition * 100).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP)),
+        })
+    size = raw.get("size_name") or raw.get("size")
+    return {
+        "size": size if isinstance(size, str) and size else None,
+        "size_id": raw.get("size_id"),
+        "option_ids": raw.get("option_ids") or [],
+        "addons": addons,
+    }
+
+
+def _panel_order(row: dict, items: list[dict], customer: dict | None) -> dict:
+    """Pedido no formato que as telas do painel consomem (types/order.ts).
+
+    order_items e items apontam para a mesma lista (KDS lê items,
+    quadro/mesas leem order_items); discount é o alias de
+    discount_amount; customer/customer_name vêm de customers quando
+    há vínculo (o nome também segue nas notes, como gravado).
+    """
+    panel_items = [
+        {
+            "id": item.get("id"),
+            "product_id": item.get("product_id"),
+            "product_name": item.get("product_name"),
+            "quantity": item.get("quantity"),
+            "unit_price": item.get("unit_price"),
+            "total_price": item.get("total_price"),
+            "notes": item.get("notes"),
+            "options": _panel_item_options(item.get("options")),
+        }
+        for item in items
+    ]
+    order = {field: row.get(field) for field in (
+        "id", "restaurant_id", "customer_id", "table_id", "courier_id",
+        "type", "status", "subtotal", "delivery_fee", "discount_amount",
+        "total", "payment_method", "payment_status", "order_source",
+        "external_order_id", "notes", "coupon_code", "customer_cpf",
+        "delivery_address", "delivery_number", "delivery_complement",
+        "delivery_neighborhood", "delivery_city", "delivery_state",
+        "delivery_zipcode", "ifood_delivery_by", "ifood_change_for",
+        "ifood_card_brand", "created_at", "updated_at",
+    )}
+    order["discount"] = row.get("discount_amount")
+    order["customer"] = customer
+    order["customer_name"] = customer.get("name") if customer else None
+    order["order_items"] = panel_items
+    order["items"] = panel_items
+    return order
+
+
+def _orders_with_items(db, rows: list[dict]) -> list[dict]:
+    """Anexa itens e cliente aos pedidos em duas consultas (sem N+1)."""
+    if not rows:
+        return []
+    order_ids = [str(row["id"]) for row in rows if row.get("id")]
+    items_by_order: dict[str, list[dict]] = {}
+    if order_ids:
+        items_resp = (
+            db.from_("order_items")
+            .select(_ORDER_ITEM_FIELDS)
+            .in_("order_id", order_ids)
+            .execute()
+        )
+        for item in items_resp.data or []:
+            items_by_order.setdefault(str(item.get("order_id")), []).append(item)
+    customers_by_id: dict[str, dict] = {}
+    customer_ids = list(dict.fromkeys(
+        str(row["customer_id"]) for row in rows if row.get("customer_id")
+    ))
+    if customer_ids:
+        try:
+            cust_resp = (
+                db.from_("customers")
+                .select("id, name, phone")
+                .in_("id", customer_ids)
+                .execute()
+            )
+            customers_by_id = {
+                str(c["id"]): {"id": c.get("id"), "name": c.get("name"),
+                                "phone": c.get("phone")}
+                for c in (cust_resp.data or []) if c.get("id")
+            }
+        except Exception:
+            # Cliente é enfeite da fila (nome no card/fiscal); a fila
+            # não pode cair por ele — nome segue nas notes do pedido.
+            logger.warning("order queue customer lookup failed")
+    return [
+        _panel_order(
+            row,
+            items_by_order.get(str(row.get("id")), []),
+            customers_by_id.get(str(row.get("customer_id"))),
+        )
+        for row in rows
+    ]
+
+
+@router.get("/orders")
+@router.get("/orders/")
+async def list_orders(
+    status: str | None = Query(default=None, max_length=32),
+    all_orders: bool = Query(default=False, alias="all"),
+    identity: dict = Depends(require_user),
+):
+    """Fila de pedidos da loja do usuário autenticado, mais recentes primeiro.
+
+    Sem filtro devolve os últimos pedidos em qualquer status (o quadro
+    separa as colunas e o KDS filtra 'preparing' na tela);
+    ?status= filtra um status e ?all=true amplia o teto da lista
+    (tela fiscal). Lista simples, como as telas esperam.
+    """
+    restaurant_id = _order_membership(identity)
+    wanted = (status or "").strip().lower() or None
+    if wanted and wanted not in _ORDER_QUEUE_STATUSES:
+        raise HTTPException(status_code=422, detail="Invalid order status")
+    db = get_admin_db()
+    try:
+        query = (
+            db.from_("orders")
+            .select(_ORDER_QUEUE_FIELDS)
+            .eq("restaurant_id", restaurant_id)
+            .is_("deleted_at", "null")
+        )
+        if wanted:
+            query = query.eq("status", wanted)
+        resp = (
+            query.order("created_at", desc=True)
+            .limit(_ORDER_QUEUE_LIMIT_ALL if all_orders else _ORDER_QUEUE_LIMIT)
+            .execute()
+        )
+        return _orders_with_items(db, resp.data or [])
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Error listing orders: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Orders unavailable") from None
+
+
+def _valid_order_transition(current: str, target: str) -> bool:
+    if current == target:
+        return True  # repetição idempotente (retry do painel)
+    if target in {"canceled", "cancelled"}:
+        return current in _ORDER_CANCELABLE
+    if current not in _ORDER_FLOW or target not in _ORDER_FLOW:
+        return False
+    return _ORDER_FLOW.index(target) > _ORDER_FLOW.index(current)
+
+
+@router.patch("/orders/{order_id}/status")
+async def update_order_status(
+    order_id: str,
+    payload: OrderStatusPayload,
+    identity: dict = Depends(require_user),
+):
+    """Avança/cancela um pedido da própria loja (quadro e KDS do painel).
+
+    404 para pedido de outra loja ou inexistente; 409 para transição
+    inválida (regressão, terminal, status iFood) e para pedido iFood,
+    que só muda pela ação iFood. A gravação é compare-and-swap no
+    status lido, para dois avanços simultâneos não se atropelarem.
+    """
+    restaurant_id = _order_membership(identity)
+    target = payload.status.strip().lower()
+    if target == "cancelled":
+        target = "canceled"
+    if target not in _ORDER_QUEUE_STATUSES:
+        raise HTTPException(status_code=422, detail="Invalid order status")
+    db = get_admin_db()
+    require_legal_consent(db, str(identity.get("id") or ""))
+    require_restaurant_operating(db, restaurant_id)
+    try:
+        resp = (
+            db.from_("orders")
+            .select(_ORDER_QUEUE_FIELDS)
+            .eq("id", order_id)
+            .eq("restaurant_id", restaurant_id)
+            .is_("deleted_at", "null")
+            .limit(1)
+            .execute()
+        )
+        if not resp.data:
+            raise HTTPException(status_code=404, detail="Order not found")
+        order = resp.data[0]
+        if str(order.get("order_source") or "").lower() == "ifood":
+            raise HTTPException(
+                status_code=409,
+                detail="Pedido iFood muda de status pela ação iFood do painel.",
+            )
+        current = str(order.get("status") or "").strip().lower()
+        if current == "cancelled":
+            current = "canceled"
+        if not _valid_order_transition(current, target):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Transição de status inválida: {current or '?'} → {target}.",
+            )
+        if current != target:
+            updated = (
+                db.from_("orders")
+                .update({
+                    "status": target,
+                    "updated_at": datetime.now(UTC).isoformat(),
+                })
+                .eq("id", order_id)
+                .eq("restaurant_id", restaurant_id)
+                .eq("status", order.get("status"))
+                .execute()
+            )
+            rows = getattr(updated, "data", None) or []
+            if not rows:
+                # Outro avanço venceu a corrida: se já está no alvo,
+                # é sucesso idempotente; senão, conflito honesto.
+                again = (
+                    db.from_("orders")
+                    .select(_ORDER_QUEUE_FIELDS)
+                    .eq("id", order_id)
+                    .eq("restaurant_id", restaurant_id)
+                    .is_("deleted_at", "null")
+                    .limit(1)
+                    .execute()
+                )
+                if not again.data:
+                    raise HTTPException(status_code=404, detail="Order not found")
+                order = again.data[0]
+                now_status = str(order.get("status") or "").strip().lower()
+                if now_status == "cancelled":
+                    now_status = "canceled"
+                if now_status != target:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="O pedido mudou de status; atualize a fila.",
+                    )
+            else:
+                order = {**order, **rows[0]}
+        return _orders_with_items(db, [order])[0]
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Error updating order status: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Orders unavailable") from None
 
 
 @router.get("/orders/{order_id}")
