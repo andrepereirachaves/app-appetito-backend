@@ -638,7 +638,26 @@ def _extract_option_selection(options) -> tuple[dict[str, int], str | None]:
 
 @router.get("/health")
 async def health():
-    return {"status": "ok", "service": "cardapiodigital"}
+    # Readiness booleans only (never values): lets the operator confirm,
+    # before pointing the Mercado Pago webhook at a public URL (e.g. a
+    # Cloudflare Tunnel), that the secret/catalog/token reached this
+    # process. Same *_configured convention as the free-subset Worker.
+    try:
+        provider_name = mp_subscriptions.subscription_provider_name()
+    except Exception:
+        provider_name = "unavailable"
+    return {
+        "status": "ok",
+        "service": "cardapiodigital",
+        "subscription_provider": provider_name,
+        "mercado_pago_webhook_configured": bool(
+            os.environ.get("MERCADO_PAGO_WEBHOOK_SECRET", "").strip()
+        ),
+        "mercado_pago_subscription_configured": mp_subscriptions.configured(),
+        "mercado_pago_plan_catalog_configured": bool(
+            mp_subscriptions.plan_catalog()
+        ),
+    }
 
 
 @router.get("/internal/integrations/health")
@@ -2934,7 +2953,11 @@ async def mercadopago_webhook(request: Request):
         raise HTTPException(status_code=500, detail="Internal server error") from None
 
     try:
-        event = await provider.interpret_webhook(payload, request.headers)
+        event = await provider.interpret_webhook(
+            payload,
+            request.headers,
+            data_id_query=request.query_params.get("data.id"),
+        )
     except PaymentProviderInvalidPayload:
         logger.warning("Mercado Pago webhook rejected: invalid JSON body")
         raise HTTPException(status_code=400, detail="Invalid JSON body") from None

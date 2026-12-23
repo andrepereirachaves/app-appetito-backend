@@ -75,15 +75,23 @@ def verify_ubereats_signature(query_secret: str | None) -> bool:
     return bool(query_secret and _constant_time_equals(query_secret, secret))
 
 
-def verify_mercadopago_signature(payload: bytes, x_signature: str, x_request_id: str) -> bool:
-    """Verify Mercado Pago IPN signature.
+def verify_mercadopago_signature(
+    payload: bytes,
+    x_signature: str,
+    x_request_id: str,
+    data_id_query: str | None = None,
+) -> bool:
+    """Verify Mercado Pago webhook signature (official x-signature HMAC).
 
     Mercado Pago signs notifications with an ``x-signature`` header of the
     form ``ts=<unix-ts>,v1=<hex-hmac>``.  The signed manifest is::
 
         id:<data.id>;request-id:<x-request-id>;ts:<ts>;
 
-    where ``data.id`` is the notification id from the JSON body.
+    Per the official validator, ``data.id`` comes from the ``data.id``
+    query parameter (the body ``data.id`` is only a fallback when the
+    query parameter is absent), alphanumeric ids are lowercased before
+    signing, and any missing part is left out of the manifest entirely.
     """
     secret = os.environ.get("MERCADO_PAGO_WEBHOOK_SECRET", "")
     if not secret:
@@ -98,12 +106,21 @@ def verify_mercadopago_signature(payload: bytes, x_signature: str, x_request_id:
     v1 = parts.get("v1", "")
     if not (ts and v1):
         return False
-    try:
-        body = json.loads(payload)
-        data_id = str((body.get("data") or {}).get("id", ""))
-    except (ValueError, TypeError):
-        return False
-    manifest = f"id:{data_id};request-id:{x_request_id};ts:{ts};"
+    data_id = str(data_id_query or "").strip()
+    if not data_id:
+        try:
+            body = json.loads(payload)
+            data_id = str((body.get("data") or {}).get("id", "")).strip()
+        except (ValueError, TypeError, AttributeError):
+            data_id = ""
+    if data_id.isalnum():
+        data_id = data_id.lower()
+    manifest = ""
+    if data_id:
+        manifest += f"id:{data_id};"
+    if x_request_id:
+        manifest += f"request-id:{x_request_id};"
+    manifest += f"ts:{ts};"
     return _constant_time_equals(v1, _hmac_sha256_hex(secret, manifest.encode("utf-8")))
 
 

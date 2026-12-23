@@ -145,6 +145,13 @@ async def verify_stripe_webhook(payload: bytes, sig_header: str) -> dict | None:
         return None
 
 
-async def verify_mercadopago_webhook(payload: bytes, x_signature: str, x_request_id: str) -> bool:
-    """Verify a Mercado Pago IPN notification signature (HMAC-SHA256)."""
-    return verify_mercadopago_signature(payload, x_signature, x_request_id)
+async def verify_mercadopago_webhook(
+    payload: bytes,
+    x_signature: str,
+    x_request_id: str,
+    data_id_query: str | None = None,
+) -> bool:
+    """Verify a Mercado Pago webhook signature (HMAC-SHA256)."""
+    return verify_mercadopago_signature(
+        payload, x_signature, x_request_id, data_id_query
+    )
