@@ -121,7 +121,10 @@ class PaymentProvider(ABC):
 
     @abstractmethod
     async def interpret_webhook(
-        self, payload: bytes, headers: Mapping[str, str]
+        self,
+        payload: bytes,
+        headers: Mapping[str, str],
+        data_id_query: str | None = None,
     ) -> ProviderWebhookEvent | None:
         """Validate the official signature/token and normalize the event.
 

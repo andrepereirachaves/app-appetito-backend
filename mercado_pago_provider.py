@@ -299,13 +299,17 @@ class MercadoPagoProvider(PaymentProvider):
         )
 
     async def interpret_webhook(
-        self, payload: bytes, headers: Mapping[str, str]
+        self,
+        payload: bytes,
+        headers: Mapping[str, str],
+        data_id_query: str | None = None,
     ) -> ProviderWebhookEvent | None:
         x_signature = _header(headers, "x-signature")
         x_request_id = _header(headers, "x-request-id")
-        # Reuses the existing official Mercado Pago x-signature check.
+        # Official Mercado Pago x-signature check; data.id comes from the
+        # query parameter when present (see webhooks.py).
         if not await payments.verify_mercadopago_webhook(
-            payload, x_signature, x_request_id
+            payload, x_signature, x_request_id, data_id_query
         ):
             return None
         try:

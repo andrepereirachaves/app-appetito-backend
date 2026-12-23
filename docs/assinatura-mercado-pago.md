@@ -53,19 +53,65 @@ cobrança é criada. Testes são todos mockados.
 
 1. **Migration** `20261222190000_subscription_provider_mercado_pago.sql`
    (colunas `provider_*`, backfill Stripe, ids Stripe anuláveis).
-   Aplicar **antes** de configurar token/catálogo: sem ela o webhook
-   de assinatura responde erro e o Mercado Pago reentrega.
+   Aplicada e conferida no banco vivo em 22/12/2026. Sem ela o webhook
+   de assinatura responderia erro e o Mercado Pago reentregaria.
 2. **Conta ativada para cobrar** no Mercado Pago (empresa, identidade,
-   banco) — sem isso a API recusa criar assinatura.
-3. **Webhook da aplicação** apontando para
-   `https://<dominio-do-nucleo>/webhook/mercadopago` com os tópicos
-   `subscription_preapproval`, `subscription_authorized_payment` e
-   `payment`, na mesma aplicação dona da credencial.
-4. **Catálogo no ambiente** com os três planos e, se quiser a
-   conferência, os `mercado_pago_plan_id` dos planos criados.
-5. **Testar com credencial de teste / valor pequeno** antes de cobrar
-   restaurante de verdade: checkout, autorização, primeira fatura,
-   Pix avulso, troca de plano, cancelamento e webhook repetido.
+   banco, endereço). Em 23/12/2026 a conta vendia, mas reportava
+   `address_pending` no faturamento: o titular resolve no painel antes
+   do teste real; isso não bloqueou a criação dos planos.
+3. **Núcleo completo público em HTTPS** (a rota não existe no
+   subconjunto gratuito publicado, que responde 503 nela). No gratuito:
+   Cloudflare Tunnel da máquina do André apontando para o núcleo local.
+   Antes de configurar o painel, conferir
+   `GET https://<url-publica>/health` = 200 com
+   `mercado_pago_subscription_configured` e
+   `mercado_pago_plan_catalog_configured` em `true` (são só booleanos,
+   nenhum valor vaza); `mercado_pago_webhook_configured` só vira `true`
+   depois do passo 5, porque a assinatura secreta nasce ao salvar o
+   webhook no painel. Se algum dos dois primeiros vier `false`, a
+   variável correspondente não chegou ao processo: resolver antes.
+4. **Ambiente do núcleo** (só nomes; valores só no cofre/ambiente,
+   nunca no repositório nem no chat):
+   `SUBSCRIPTION_PROVIDER` (vazio), `MERCADO_PAGO_ACCESS_TOKEN`,
+   `MERCADO_PAGO_WEBHOOK_SECRET` (gerado no passo 5),
+   `MERCADO_PAGO_SUBSCRIPTION_PLANS_JSON` (catálogo abaixo),
+   `APP_DOMAIN` (painel público, retorno do checkout),
+   `PIX_WEBHOOK_URL` e `MERCADO_PAGO_SUBSCRIPTION_WEBHOOK_URL` (ambas
+   `https://<url-publica>/webhook/mercadopago`), além das variáveis do
+   núcleo já existentes (`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`,
+   `SUPABASE_ANON_KEY` etc.). Catálogo, com os
+   `mercado_pago_plan_id` dos três planos já criados na conta
+   (conferência de valor/moeda/frequência, não vínculo):
+
+   ```json
+   {"essencial":{"name":"Essencial","amount_cents":5900,"currency":"brl","mercado_pago_plan_id":"<id-do-plano-essencial>"},"atendimento-ia":{"name":"Atendimento IA","amount_cents":11900,"currency":"brl","mercado_pago_plan_id":"<id-do-plano-atendimento-ia>"},"completo":{"name":"Completo","amount_cents":17900,"currency":"brl","mercado_pago_plan_id":"<id-do-plano-completo>"}}
+   ```
+
+5. **Webhook no painel do Mercado Pago**, na mesma aplicação dona da
+   credencial de produção (`saas_appetito_grid`): Suas integrações →
+   aplicação → **Webhooks > Configurar notificações** → URL de produção
+   `https://<url-publica>/webhook/mercadopago` → marcar os eventos
+   **Pagamentos** (`payment`) e **Planos e assinaturas**
+   (`subscription_preapproval` e `subscription_authorized_payment`) →
+   **Salvar**, o que gera a assinatura secreta → revelar a assinatura e
+   guardar como `MERCADO_PAGO_WEBHOOK_SECRET` no ambiente do núcleo
+   (entrada segura) → reiniciar o núcleo → reconferir o `/health` do
+   passo 3. Não usar a URL do Worker gratuito: ela responde 503 e só
+   geraria reentregas falhando. A validação é o x-signature oficial
+   (HMAC-SHA256 do manifest `id:<data.id>;request-id:<x-request-id>;ts:<ts>;`,
+   `data.id` da query em minúsculas, parte ausente fora do manifest) e
+   falha fechada sem o secret.
+6. **Teste pequeno, sem cobrar restaurante real**, nesta ordem:
+   (a) simulação de notificação pelo painel e conferência em
+   `GET /internal/integrations/health` (provedor `mercado_pago`);
+   (b) restaurante de teste próprio, checkout do Essencial com o
+   próprio cartão/conta e cancelamento em seguida, conferindo
+   autorização, primeira fatura e webhook repetido (duplicado não
+   duplica efeito); (c) Pix avulso do mesmo restaurante de teste,
+   conferindo QR, confirmação por webhook e renovação de 30 dias;
+   (d) troca de plano e cancelamento. Só depois cobrar restaurante de
+   verdade. Plano criado na conta não cobra ninguém; assinatura só
+   nasce quando um pagador autoriza.
 
 ## O que sai depois (não neste passo)
 

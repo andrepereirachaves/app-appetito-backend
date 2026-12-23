@@ -202,7 +202,7 @@ class FakeProvider:
         self.refund_calls.append(kwargs)
         return self.refund
 
-    async def interpret_webhook(self, payload, headers):
+    async def interpret_webhook(self, payload, headers, data_id_query=None):
         return self.event
 
 
