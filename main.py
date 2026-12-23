@@ -50,7 +50,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=_origins,
     allow_credentials=_allow_credentials,
-    allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "X-Order-Tracking-Token", "Stripe-Signature", "X-Signature", "X-Request-Id", "X-Hub-Signature-256", "X-Telegram-Bot-Api-Secret-Token", "X-Webhook-Secret", "X-IFood-Signature"],
 )
 
