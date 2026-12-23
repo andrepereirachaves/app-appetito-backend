@@ -64,11 +64,12 @@ cobrança é criada. Testes são todos mockados.
    Cloudflare Tunnel da máquina do André apontando para o núcleo local.
    Antes de configurar o painel, conferir
    `GET https://<url-publica>/health` = 200 com
-   `mercado_pago_webhook_configured`,
    `mercado_pago_subscription_configured` e
-   `mercado_pago_plan_catalog_configured` todos `true` (são só booleanos,
-   nenhum valor vaza). Se algum vier `false`, a variável correspondente
-   não chegou ao processo: não apontar o webhook ainda.
+   `mercado_pago_plan_catalog_configured` em `true` (são só booleanos,
+   nenhum valor vaza); `mercado_pago_webhook_configured` só vira `true`
+   depois do passo 5, porque a assinatura secreta nasce ao salvar o
+   webhook no painel. Se algum dos dois primeiros vier `false`, a
+   variável correspondente não chegou ao processo: resolver antes.
 4. **Ambiente do núcleo** (só nomes; valores só no cofre/ambiente,
    nunca no repositório nem no chat):
    `SUBSCRIPTION_PROVIDER` (vazio), `MERCADO_PAGO_ACCESS_TOKEN`,
