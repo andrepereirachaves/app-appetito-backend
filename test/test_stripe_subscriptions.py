@@ -98,9 +98,9 @@ class FakeStripe:
 
 def catalog():
     return {
-        "basico": {"name": "Plano Básico", "amount_cents": 5900,
+        "basico": {"name": "Plano Básico", "amount_cents": 7700,
                    "currency": "brl", "stripe_price_id": "price_test_basic"},
-        "completo": {"name": "Plano Completo", "amount_cents": 17900,
+        "completo": {"name": "Plano Completo", "amount_cents": 25700,
                      "currency": "brl", "stripe_price_id": "price_test_full"},
     }
 
@@ -129,8 +129,8 @@ def subscription_event(event_id="evt_sub_create", status="trialing"):
     }}}
 
 
-def invoice_event(event_id, event_type, *, invoice_id="in_test_1", amount=5900,
-                  paid=5900, currency="brl", billing_reason="subscription_create"):
+def invoice_event(event_id, event_type, *, invoice_id="in_test_1", amount=7700,
+                  paid=7700, currency="brl", billing_reason="subscription_create"):
     return {"id": event_id, "type": event_type, "data": {"object": {
         "id": invoice_id, "subscription": "sub_test_1", "customer": "cus_test_1",
         "amount_due": amount, "amount_paid": paid, "currency": currency,

@@ -464,7 +464,10 @@ Configure `STRIPE_SUBSCRIPTION_PLANS_JSON` no ambiente do núcleo. O valor é um
 objeto JSON indexado por código do plano; cada entrada contém `name`,
 `amount_cents`, `currency` (`brl`) e `stripe_price_id` de um Price recorrente
 mensal já criado no Stripe. O código não fixa nomes nem preços. Os valores em
-validação são Essencial (R$ 59), Atendimento IA (R$ 119) e Completo (R$ 179),
+validação são Essencial (R$ 77, 250 pedidos/mês no texto do plano),
+Atendimento IA (R$ 157) e Completo (R$ 257) — decisão de André em
+24/12/2026; a assinatura vigente é pelo Mercado Pago, ver
+`docs/assinatura-mercado-pago.md` —,
 sem comissão por pedido; cadastre os respectivos Prices e mantenha esse mapa
 no ambiente/cofre, nunca no repositório. `STRIPE_SUBSCRIPTION_TRIAL_DAYS` e
 `STRIPE_SUBSCRIPTION_GRACE_DAYS` controlam o teste e a tolerância antes da

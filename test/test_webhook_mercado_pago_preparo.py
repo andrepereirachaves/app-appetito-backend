@@ -78,7 +78,7 @@ def test_health_reports_readiness_booleans_without_values(monkeypatch):
             {
                 "essencial": {
                     "name": "Essencial",
-                    "amount_cents": 5900,
+                    "amount_cents": 7700,
                     "currency": "brl",
                 }
             }

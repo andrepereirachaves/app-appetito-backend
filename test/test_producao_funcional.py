@@ -380,7 +380,7 @@ def test_ifood_process_event_local_mode_ignored():
 
 def set_plans(monkeypatch):
     monkeypatch.setenv("STRIPE_SUBSCRIPTION_PLANS_JSON", json.dumps({
-        "basico": {"name": "Essencial", "amount_cents": 5900, "currency": "brl",
+        "basico": {"name": "Essencial", "amount_cents": 7700, "currency": "brl",
                    "stripe_price_id": "price_test_basic"},
     }))
     monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_fake_only")
@@ -438,7 +438,7 @@ def test_pix_automatico_only_when_explicitly_enabled(monkeypatch):
     params, _ = provider.checkout
     assert params["payment_method_types"] == ["card", "pix"]
     mandate = params["payment_method_options"]["pix"]["mandate_options"]
-    assert mandate["amount"] == 5900
+    assert mandate["amount"] == 7700
     assert mandate["payment_schedule"] == "monthly"
 
 
@@ -451,12 +451,12 @@ def test_pix_monthly_one_time_checkout(monkeypatch):
     params, _ = provider.checkout
     assert params["mode"] == "payment"
     assert params["payment_method_types"] == ["pix"]
-    assert params["line_items"][0]["price_data"]["unit_amount"] == 5900
+    assert params["line_items"][0]["price_data"]["unit_amount"] == 7700
     assert params["metadata"]["purpose"] == "subscription_pix"
     assert result["recurring"] is False
 
 
-def pix_event(event_id="evt_pix_1", amount=5900, currency="brl",
+def pix_event(event_id="evt_pix_1", amount=7700, currency="brl",
               payment_status="paid", session_id="cs_pix_1",
               event_type="checkout.session.completed"):
     return {"id": event_id, "type": event_type, "data": {"object": {

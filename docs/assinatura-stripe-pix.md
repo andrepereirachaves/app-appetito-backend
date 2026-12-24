@@ -33,8 +33,9 @@ do cardápio continua no Mercado Pago; são coisas diferentes.
 - `STRIPE_WEBHOOK_SECRET` — secret do endpoint de webhook.
 - `STRIPE_SUBSCRIPTION_PLANS_JSON` — mapa código → `{name, amount_cents,
   currency: "brl", stripe_price_id}` com Price **recorrente mensal** de cada
-  plano (ex.: Essencial 5900, Atendimento IA 9900 ou 11900, Completo 17900 —
-  preço do IA ainda é decisão do André).
+  plano (ex.: Essencial 7700, Atendimento IA 15700, Completo 25700 —
+  preços vigentes desde 24/12/2026; esta rota Stripe é só reversão,
+  a assinatura vigente é pelo Mercado Pago).
 - `STRIPE_SUBSCRIPTION_PAYMENT_METHODS` — padrão `card,boleto`.
 - `STRIPE_SUBSCRIPTION_TRIAL_DAYS` (padrão 14), `STRIPE_SUBSCRIPTION_GRACE_DAYS`
   (padrão 7), `STRIPE_PIX_PERIOD_DAYS` (padrão 30).
