@@ -83,12 +83,12 @@ ou dado de outro restaurante na tela.
   pausa pelo fluxo integrado, estoque/disponibilidade atualizados
   pela integração antes de 24/12, e a frase honesta sobre o que a
   integradora não enxerga.
-- Preços em hipótese para validar, sem comissão por pedido:
-  Essencial R$ 59/mês, Atendimento IA R$ 119/mês, Completo
-  R$ 179/mês; meta de 20 restaurantes fundadores no Maranhão.
-  **Decisão pendente do André:** baixar o Atendimento IA para
-  R$ 99/mês como preço de fundador ou manter R$ 119. O preço dito
-  na demo tem de ser o preço exibido no painel e o do Price ID do
-  Stripe — se divergirem, a demo não cita preço fechado.
+- Preços vigentes (decisão de André em 24/12/2026), sem comissão
+  por pedido: Essencial R$ 77/mês (250 pedidos/mês no texto do
+  plano, sem enforcement no código), Atendimento IA R$ 157/mês,
+  Completo R$ 257/mês; meta de 20 restaurantes fundadores no
+  Maranhão. O preço dito na demo tem de ser o preço exibido no
+  painel e o do plano do Mercado Pago — se divergirem, a demo não
+  cita preço fechado.
 - Fechamento: data de início do piloto, quem configura o cardápio
   junto, e canal de suporte (preencher pelo André).

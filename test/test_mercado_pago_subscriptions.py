@@ -150,10 +150,10 @@ class FakeMP:
 
 def catalog():
     return {
-        "essencial": {"name": "Essencial", "amount_cents": 5900, "currency": "brl"},
-        "atendimento-ia": {"name": "Atendimento IA", "amount_cents": 11900,
+        "essencial": {"name": "Essencial", "amount_cents": 7700, "currency": "brl"},
+        "atendimento-ia": {"name": "Atendimento IA", "amount_cents": 15700,
                            "currency": "brl"},
-        "completo": {"name": "Completo", "amount_cents": 17900, "currency": "brl"},
+        "completo": {"name": "Completo", "amount_cents": 25700, "currency": "brl"},
     }
 
 
@@ -183,7 +183,7 @@ def seed_db(status="pending", plan_code="essencial"):
     })
 
 
-def preapproval(status="authorized", amount=59.0, plan_code="essencial", **extra):
+def preapproval(status="authorized", amount=77.0, plan_code="essencial", **extra):
     data = {
         "id": "preapproval-1", "status": status, "payer_id": 999,
         "external_reference": f"appetito-sub:restaurant-1:{plan_code}",
@@ -223,11 +223,11 @@ def test_provider_padrao_e_mercado_pago_e_reversao_stripe(monkeypatch):
 def test_catalogo_reaproveita_valores_do_stripe_sem_price_id(monkeypatch):
     monkeypatch.delenv("MERCADO_PAGO_SUBSCRIPTION_PLANS_JSON", raising=False)
     monkeypatch.setenv("STRIPE_SUBSCRIPTION_PLANS_JSON", json.dumps({
-        "essencial": {"name": "Essencial", "amount_cents": 5900,
+        "essencial": {"name": "Essencial", "amount_cents": 7700,
                       "currency": "brl", "stripe_price_id": "price_fake"},
     }))
     plans = billing.plan_catalog()
-    assert plans["essencial"]["amount_cents"] == 5900
+    assert plans["essencial"]["amount_cents"] == 7700
     assert plans["essencial"]["mercado_pago_plan_id"] is None
 
 
@@ -246,7 +246,7 @@ def test_checkout_cria_preapproval_pendente_com_valor_do_servidor(monkeypatch):
     assert payload["status"] == "pending"
     assert payload["payer_email"] == "admin@example.invalid"
     assert payload["external_reference"] == "appetito-sub:restaurant-1:completo"
-    assert payload["auto_recurring"]["transaction_amount"] == 179.0
+    assert payload["auto_recurring"]["transaction_amount"] == 257.0
     assert payload["auto_recurring"]["currency_id"] == "BRL"
     assert payload["auto_recurring"]["free_trial"] == {
         "frequency": 14, "frequency_type": "days"}
@@ -297,7 +297,7 @@ def test_fatura_aprovada_ativa_e_registra_e_repetida_e_idempotente(monkeypatch):
     provider.preapprovals["preapproval-1"] = preapproval()
     provider.invoices["777"] = {
         "id": 777, "preapproval_id": "preapproval-1", "status": "processed",
-        "transaction_amount": "59.00", "currency_id": "BRL",
+        "transaction_amount": "77.00", "currency_id": "BRL",
         "debit_date": "2026-12-22T00:00:00+00:00",
         "payment": {"id": 555, "status": "approved"},
     }
@@ -308,7 +308,7 @@ def test_fatura_aprovada_ativa_e_registra_e_repetida_e_idempotente(monkeypatch):
     assert sub["status"] == "active" and sub["provider"] == "mercado_pago"
     assert sub["stripe_subscription_id"] is None
     invoice = db.tables["subscription_invoices"][0]
-    assert invoice["status"] == "paid" and invoice["amount_paid"] == 5900
+    assert invoice["status"] == "paid" and invoice["amount_paid"] == 7700
     assert invoice["provider_invoice_id"] == "777"
     assert db.tables["restaurants"][0]["subscription_status"] == "active"
     assert handle(db, provider, "subscription_authorized_payment",
@@ -336,7 +336,7 @@ def test_fatura_recusada_vira_inadimplente(monkeypatch):
     db, provider = seed_db(status="active"), FakeMP()
     provider.invoices["779"] = {
         "id": 779, "preapproval_id": "preapproval-1", "status": "recycling",
-        "transaction_amount": 59.0, "currency_id": "BRL",
+        "transaction_amount": 77.0, "currency_id": "BRL",
         "debit_date": "2027-01-15T00:00:00+00:00",
         "payment": {"id": 557, "status": "rejected"},
     }
@@ -360,10 +360,10 @@ def test_pix_avulso_gera_qr_e_pago_renova_30_dias_uma_vez(monkeypatch):
     assert result["copy_paste_code"] == "pix-copia-e-cola"
     assert payload["payment_method_id"] == "pix"
     assert payload["external_reference"] == "appetito-sub-pix:restaurant-1:essencial"
-    assert payload["transaction_amount"] == 59.0
+    assert payload["transaction_amount"] == 77.0
 
     provider.payments["123456"] = {
-        "id": 123456, "status": "approved", "transaction_amount": 59.0,
+        "id": 123456, "status": "approved", "transaction_amount": 77.0,
         "currency_id": "BRL",
         "external_reference": "appetito-sub-pix:restaurant-1:essencial",
         "payer": {"id": 999},
@@ -398,14 +398,14 @@ def test_troca_de_plano_agenda_e_fatura_nova_aplica(monkeypatch):
         db, provider, restaurant_id="restaurant-1", plan_code="completo")
     assert result["status"] == "scheduled"
     _id, payload, _idem = provider.updated[0]
-    assert payload["auto_recurring"]["transaction_amount"] == 179.0
+    assert payload["auto_recurring"]["transaction_amount"] == 257.0
     # Plano local ainda é o antigo até pagar a fatura nova.
     assert db.tables["restaurant_subscriptions"][0]["plan_code"] == "essencial"
 
-    provider.preapprovals["preapproval-1"] = preapproval(amount=179.0)
+    provider.preapprovals["preapproval-1"] = preapproval(amount=257.0)
     provider.invoices["780"] = {
         "id": 780, "preapproval_id": "preapproval-1", "status": "processed",
-        "transaction_amount": 179.0, "currency_id": "BRL",
+        "transaction_amount": 257.0, "currency_id": "BRL",
         "payment": {"id": 558, "status": "approved"},
     }
     handle(db, provider, "subscription_authorized_payment", "780", "evt-inv-4")

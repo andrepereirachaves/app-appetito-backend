@@ -6,6 +6,17 @@ era Mercado Pago; agora a assinatura também. O código Stripe fica como
 rota de reversão (`SUBSCRIPTION_PROVIDER=stripe`) e para o histórico;
 nenhuma cobrança nova nasce no Stripe com o padrão atual.
 
+Preços vigentes (decisão de André em 24/12/2026): **Essencial
+R$ 77,00/mês** (250 pedidos/mês no texto do plano), **Atendimento IA
+R$ 157,00/mês** e **Completo R$ 257,00/mês**, sem comissão por pedido.
+Os três planos novos foram criados e estão ativos na conta do Mercado
+Pago (ids no catálogo abaixo); ninguém foi cobrado. Os planos antigos
+de R$ 59/R$ 119/R$ 179 continuam ativos na conta, sem assinantes
+conhecidos, e não devem ser usados em checkout novo. Não há
+enforcement de limite de pedidos por plano no núcleo: os 250 pedidos
+do Essencial são texto/configuração comercial, sem contador nem
+bloqueio no código.
+
 ## Desenho implementado
 
 | Forma | Como funciona |
@@ -23,7 +34,7 @@ Com `preapproval_plan_id`, a API exige `card_token_id` — tokenização do
 cartão no painel (MercadoPago.js + chave pública) — e não há checkout
 hospedado vinculado ao restaurante; o link do plano é genérico e o
 vínculo dependeria do e-mail do pagador. Os três planos criados na
-conta (Essencial R$ 59, Atendimento IA R$ 119, Completo R$ 179) entram
+conta (Essencial R$ 77, Atendimento IA R$ 157, Completo R$ 257) entram
 como **conferência**: se o `mercado_pago_plan_id` estiver no catálogo,
 o núcleo valida valor/moeda/frequência do plano da conta antes do
 checkout. Usar os planos como vínculo é uma etapa futura do painel
@@ -37,7 +48,7 @@ checkout. Usar os planos como vínculo é uma etapa futura do painel
 - `MERCADO_PAGO_WEBHOOK_SECRET` — secret x-signature já usado.
 - `MERCADO_PAGO_SUBSCRIPTION_PLANS_JSON` — mapa código →
   `{name, amount_cents, currency: "brl", mercado_pago_plan_id?}`
-  (Essencial 5900, Atendimento IA 11900, Completo 17900). Sem ele,
+  (Essencial 7700, Atendimento IA 15700, Completo 25700). Sem ele,
   nomes/valores vêm de `STRIPE_SUBSCRIPTION_PLANS_JSON`.
 - `SUBSCRIPTION_TRIAL_DAYS` (14), `SUBSCRIPTION_GRACE_DAYS` (7),
   `SUBSCRIPTION_PIX_PERIOD_DAYS` (30),
@@ -84,7 +95,7 @@ cobrança é criada. Testes são todos mockados.
    (conferência de valor/moeda/frequência, não vínculo):
 
    ```json
-   {"essencial":{"name":"Essencial","amount_cents":5900,"currency":"brl","mercado_pago_plan_id":"<id-do-plano-essencial>"},"atendimento-ia":{"name":"Atendimento IA","amount_cents":11900,"currency":"brl","mercado_pago_plan_id":"<id-do-plano-atendimento-ia>"},"completo":{"name":"Completo","amount_cents":17900,"currency":"brl","mercado_pago_plan_id":"<id-do-plano-completo>"}}
+   {"essencial":{"name":"Essencial","amount_cents":7700,"currency":"brl","mercado_pago_plan_id":"b55177066e76458a8cc25f022ebebc3d"},"atendimento-ia":{"name":"Atendimento IA","amount_cents":15700,"currency":"brl","mercado_pago_plan_id":"959fee71e10341178fa6c6a61a5bf140"},"completo":{"name":"Completo","amount_cents":25700,"currency":"brl","mercado_pago_plan_id":"5dacf0cd5a2c4554a53bf8fb3ba93f0c"}}
    ```
 
 5. **Webhook no painel do Mercado Pago**, na mesma aplicação dona da

@@ -33,7 +33,7 @@ fora até a sprint de 28/12/2026; PDV não fiscal.
 | Tabela `carts_abandoned` criada | Muse/André | Pendente | Pendência registrada em 15/12/2026; confirmar antes de ligar carrinho abandonado |
 | Credenciais novas e rotacionadas de Stripe, Supabase e Mercado Pago | André | Pendente do André | Chaves do zip de 15/12/2026 não vão para produção; revogar PAT do Supabase colado no chat |
 | Conta recebedora do Pix confirmada (André ou restaurante piloto) | André | Pendente do André | Sem isso, passo 7 do ensaio não roda |
-| Price IDs recorrentes do Stripe criados e conferidos contra preços do painel | André | Pendente do André | Preços em hipótese: R$ 59 / R$ 119 / R$ 179; decisão R$ 99 do Atendimento IA pendente |
+| Planos do Mercado Pago criados e conferidos contra preços do painel | Muse/André | Planos criados e ativos; catálogo no `.env` do núcleo pendente | Preços vigentes desde 24/12/2026: Essencial R$ 77 (250 pedidos/mês no texto, sem enforcement) / Atendimento IA R$ 157 / Completo R$ 257; planos antigos 59/119/179 seguem ativos sem assinantes conhecidos; ninguém cobrado |
 | Webhook iFood centralizado ligado só com endpoint HTTPS público | André/Muse | Pendente de terceiro + André | Hoje desativado nos dois aplicativos (esperado); homologação iFood pendente |
 | Webhook do distribuído desligado; polling local; um consumidor por loja | Muse | Pronto em código mockado | OC-08B PR desktop #2 / totem #2; não provado com iFood real |
 | `merchant_id` no status iFood, pinagem `requirements.txt`, revisão do núcleo | Muse | **Bloqueado** | OC-16 backend aguardando confirmação explícita do André |
@@ -80,7 +80,7 @@ um consumidor por loja. Fiscal não entra.
 2. Conta recebedora do Pix (dele ou do restaurante piloto) e
    credenciais novas do Mercado Pago.
 3. Credenciais novas do Stripe, Price IDs e decisão de preço do
-   Atendimento IA (R$ 99 fundador × R$ 119).
+   Mercado Pago (não mais Stripe) e catálogo de planos no `.env` do núcleo.
 4. Rotação das chaves expostas (Stripe/Supabase do zip de
    15/12/2026) e revogação do PAT do Supabase.
 5. Valores das variáveis de produção (só no ambiente/cofre, nunca
